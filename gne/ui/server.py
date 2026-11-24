@@ -110,7 +110,8 @@ def create_app(session, *, warm: bool = True, openai: bool = False) -> FastAPI:
                 "heads": data.heads_list(), "writers": data.writers_list(),
                 "causal": data.causal_list(), "direction_sets": data.directions_list(),       # CHANGE-06 G
                 "keys": data.keys_list(),                                                     # CHANGE-07 G: 鍵つきの書き込みの鍵
-                "dose_spread": session.dose_spread()}                                         # 残差の大きさの偏り(v0.9.0)
+                "dose_spread": session.dose_spread(),                                         # 残差の大きさの偏り(v0.9.0)
+                "hadamard": session.weights.hadamard.describe() if session.weights.hadamard is not None else None}   # prism.hadamard
 
     @app.get("/api/vocab")
     def vocab():

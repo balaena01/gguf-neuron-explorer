@@ -4011,8 +4011,11 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
                                "書き換えたテンソルの型は auto(既定)・keep・q8_0・f16 から選びます")
             return self._inkling_export(recipe, Path(out) if out is not None else None, bake=bake, requant=requant, verify=verify,
                                         strip_meta=strip_meta, into=into, dry_run=dry_run)
+        if bake and self.weights.hadamard is not None:   # prism.hadamard(Ternary-Bonsai 2.5): 回した向きで元の大きさのまま焼き込む
+            return self._hadamard_bake(recipe, Path(out) if out is not None else None, requant=requant, dry_run=dry_run,
+                                       verify=verify, into=into, via_f16=via_f16, imatrix=imatrix, llama_quantize=llama_quantize)
         if dry_run:
-            raise GneError("BAD_ARGS", "dry_run は Inkling 2 の焼き込みだけです")
+            raise GneError("BAD_ARGS", "dry_run は Inkling 2 と prism.hadamard のモデルの焼き込みだけです")
         self._no_nw(recipe, bake=bake)                   # nw は焼き込めない(LoRA には入る)
         if recipe.proj_units:                            # 出力のあとに正規化がある層の射影: 補正の有無ごとの知らせ(v0.9.0)
             from .headproj import proj_heads
@@ -4054,6 +4057,26 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
             if not bake:
                 raise GneError("BAD_ARGS", "--verify は --bake と一緒に使います(焼き込み版と LoRA 版を比べる)")
             d["verify"] = self.check_proj_bake(recipe, Path(d["path"]), contrast=contrast)
+        return d
+
+    def _hadamard_bake(self, recipe: Recipe, out: Path | None, *, requant: str | None, dry_run: bool, verify: bool,
+                       into, via_f16: bool, imatrix, llama_quantize) -> dict:
+        """prism.hadamard のモデル(Ternary-Bonsai 2.5)の焼き込み(hadamard_bake.py): 射影の編集を回した向きに直し、Q2_0 の
+        コードを動かして元の大きさのまま書く(auto は編集が残らないテンソルだけ Q8_0)。"""
+        from .hadamard_bake import bake_recipe
+        from .headproj import proj_heads
+        if recipe.gain_units or recipe.keyed_units or recipe.nw_units or recipe.ablate is not None:
+            raise GneError("ARCH_UNSUPPORTED", "このモデル(prism.hadamard)で焼き込めるのは射影のユニット(L:Hh・L:Nn・L:attn・L:ffn の "
+                           "sS@方向)だけです", "ほかのユニットは LoRA で使ってください")
+        if verify or into is not None or via_f16 or imatrix or llama_quantize:
+            raise GneError("ARCH_UNSUPPORTED", "このモデル(prism.hadamard)の焼き込みでは --verify・--into・llama-quantize はまだ使えません",
+                           "焼き込みと LoRA の比べは docs/bonsai25.md の手順で行います")
+        if out is None and not dry_run:
+            raise GneError("BAD_ARGS", "書き出す先(--out)を指定してください")
+        heads = [p for p in proj_heads(recipe) if p.s]
+        d = bake_recipe(self, heads, out, requant=requant or "auto", dry_run=dry_run,
+                        correction=self.proj_correction_for(recipe), direction_layer=recipe.direction_layer)
+        d.update(kind="bake", recipe=recipe.to_dict(), proj_correction=self.proj_correction_label(recipe))
         return d
 
     def _inkling_export(self, recipe: Recipe, out: Path | None, *, bake: bool, requant: str | None, verify: bool,

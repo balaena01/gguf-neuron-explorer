@@ -1310,6 +1310,7 @@ async function main() {
       postNorm: () => !!(state.arch && (state.arch.layers || []).some((li) => (li.post_norm_mixer && li.post_norm_mixer !== "?")
                                                                          || (li.post_norm_ffn && li.post_norm_ffn !== "?"))),
       inkling: () => (state.arch && state.arch.inkling) || null,         // Inkling 2: 部品の名前に回(×3)を出す
+      hadamard: () => !!(state.model && state.model.hadamard),          // prism.hadamard(Ternary-Bonsai 2.5): 元の大きさのままの焼き込み
     });
     headPanel = new HeadPanel($("#head-body"), {
       onRecipe: (L, h, k) => {

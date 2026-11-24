@@ -26,8 +26,8 @@ def dequantizable(qtype: GGMLQuantizationType) -> bool:
     return qtype in _NATIVE_TYPES or can_dequantize(qtype)
 
 
-def tensor_to_f32(tensor) -> np.ndarray:
-    """ReaderTensor を float32 の numpy 配列にする。形状は (ne[-1], ..., ne[0])。"""
+def _raw_f32(tensor) -> np.ndarray:
+    """保存されたままの値を float32 に(prism.hadamard の回転は戻さない)。"""
     qtype = tensor.tensor_type
     if qtype == GGMLQuantizationType.F32:
         return np.asarray(tensor.data, dtype=np.float32)
@@ -39,6 +39,14 @@ def tensor_to_f32(tensor) -> np.ndarray:
             " F16 / Q8_0 版の GGUF を用意してください。"
         )
     return dequantize(tensor.data, qtype)
+
+
+def tensor_to_f32(tensor) -> np.ndarray:
+    """ReaderTensor を float32 の numpy 配列にする。形状は (ne[-1], ..., ne[0])。prism.hadamard で入力の軸を回して保存した重み
+    (tensor.hdmd がある、hadamard.py)は、元の向き W = W_f · H · D(· P)に戻して返す(列がニューロン、列の区切りがヘッド)。"""
+    mat = _raw_f32(tensor)
+    h = getattr(tensor, "hdmd", None)
+    return h.to_true(tensor.name, mat) if h is not None else mat
 
 
 EXPERT_CACHE_BYTES = 1 << 30           # 専門家ごとに dequantize した行列を覚えておく上限(CHANGE-05 §I)
@@ -53,13 +61,15 @@ def _slab_to_f32(tensor, e: int) -> np.ndarray:
     """3D のテンソル(numpy (n_expert, rows, …))の [e] だけを float32 にする。"""
     qtype = tensor.tensor_type
     part = np.asarray(tensor.data[e])
-    if qtype == GGMLQuantizationType.F32:
-        return part.astype(np.float32)
-    if qtype == GGMLQuantizationType.F16:
-        return part.astype(np.float32)
+    h = getattr(tensor, "hdmd", None)
+    if qtype in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
+        out = part.astype(np.float32)
+        return h.to_true(tensor.name, out) if h is not None else out
     if not can_dequantize(qtype):
         raise NotImplementedError(f"{tensor.name}: 量子化型 {qtype.name} は dequantize できません")
-    return dequantize(part, qtype)
+    out = dequantize(part, qtype)
+    h = getattr(tensor, "hdmd", None)                 # 専門家の行列も入力の軸で回してある(prism.hadamard)
+    return h.to_true(tensor.name, out) if h is not None else out
 
 
 @dataclass
@@ -115,6 +125,15 @@ class Weights:
         # Inkling 2(inkling.py): 層の並びだけを読む。重みの中身を読む処理(ニューロン・専門家・ヘッド・出力層)は止める
         from .inkling import plan_of as inkling_plan_of
         self.inkling = inkling_plan_of(self.field, self.meta.arch)
+        # prism.hadamard(hadamard.py): 入力の軸を回して保存した重みに印を付ける(tensor_to_f32 が元の向きに戻す)
+        from .hadamard import Hadamard
+        self.hadamard = Hadamard.from_fields(self.field, self.meta.arch)
+        if self.hadamard is not None:
+            import dataclasses
+            for name in self.hadamard.folded:
+                t = self._tensors.get(name)
+                if t is not None:
+                    self._tensors[name] = dataclasses.replace(t, hdmd=self.hadamard)
         self.per_visit_names = False
         if self.loop is not None:
             for name, t in list(self._tensors.items()):
@@ -508,6 +527,8 @@ class Weights:
                 rows = dequantize(np.asarray(part), t.tensor_type)
             else:
                 raise NotImplementedError(f"{t.name}: 量子化型 {t.tensor_type.name} は dequantize できません")
+            if getattr(t, "hdmd", None) is not None:          # prism.hadamard: 出力層も入力の軸で回してある
+                rows = t.hdmd.to_true(t.name, rows)
             yield i, rows
 
     def embed_rows(self, ids) -> np.ndarray:
@@ -516,10 +537,14 @@ class Weights:
         t = self.tensor("token_embd.weight")
         rows = np.asarray(t.data)[np.asarray(ids, dtype=np.int64)]
         if t.tensor_type == GGMLQuantizationType.F32:
-            return rows.astype(np.float32)
-        if t.tensor_type == GGMLQuantizationType.F16:
-            return rows.view(np.float16).astype(np.float32) if rows.dtype != np.float16 else rows.astype(np.float32)
-        return dequantize(rows, t.tensor_type)
+            out = rows.astype(np.float32)
+        elif t.tensor_type == GGMLQuantizationType.F16:
+            out = rows.view(np.float16).astype(np.float32) if rows.dtype != np.float16 else rows.astype(np.float32)
+        else:
+            out = dequantize(rows, t.tensor_type)
+        if self.hadamard is not None and "token_embd.weight" in self.hadamard.inverse:   # 回した行(latent)を元の向きに
+            out = self.hadamard.embed_true(out)
+        return out
 
     def unit_direction(self, L: int, n: int) -> np.ndarray:
         col = self.down_column(L, n)

@@ -452,9 +452,35 @@ export async function askReplace(recipe, name) {
 // サンプリングの値の短い表示(温度 1.0・top-k 20・…)
 export const samplingLabel = (sp) => (sp ? `${t("温度")} ${+sp.temperature} · top-k ${sp.top_k} · top-p ${+sp.top_p} · min-p ${+sp.min_p} · presence ${+sp.presence_penalty}` : "");
 
+// prism.hadamard(Ternary-Bonsai 2.5)の焼き込みの結果: テンソルごとの型・残った編集・方向に沿わない変化・動かしたコードと、比べの数
+function hadamardBakeHTML(x) {
+  const mib = (b) => fmt(b / 2 ** 20, 1);
+  const rows = (x.tensors || []).map((p) => {
+    if (p.edit_kept === undefined) return `<tr><td class="l">${esc(p.tensor)}</td><td>${esc(p.type)} → ${esc(p.to)}</td><td colspan="4">${esc(p.reason || "")}</td></tr>`;
+    const q2 = p.llama_q2_0 || {}, q8 = p.q8_0 || {};
+    return `<tr><td class="l">${esc(p.tensor)}</td><td>${esc(p.type)} → ${esc(p.to)}${p.fallback ? ` <span class="ng" title="${esc(p.fallback)}">⚠</span>` : ""}</td>
+      <td>${fmt(p.edit_kept, 3)}</td><td>${fmt(p.off_over_removed, 2)}</td><td>${(p.codes_changed || 0).toLocaleString()}</td>
+      <td class="muted">${fmt(q2.edit_kept, 3)} / ${fmt(q8.edit_kept, 3)}</td></tr>`;
+  }).join("");
+  const head = x.dry_run ? t("書いていません(計算だけ)。")
+    : t("{file} を書き出しました", { file: `<span class="mono">${esc(x.path)}</span>` }) + `(${fmt((x.bytes || 0) / 2 ** 30, 2)} GiB)`;
+  const size = x.same_size ? t("元の大きさのまま(書き換えたテンソル以外はバイトのまま)") : t("書き換えたテンソルの型を変えたので {m} MiB 大きくなります", { m: mib(x.growth_bytes || 0) });
+  const fb = (x.tensors || []).filter((p) => p.fallback).map((p) => `${p.tensor}: ${p.fallback}`);
+  return `<p class="note">${head} ${esc(size)}</p>
+    <div class="evx-scroll"><table class="evx mono"><thead><tr><th class="l">${t("テンソル")}</th><th>${t("型")}</th>
+      <th title="${t("方向に沿って残った編集の割合(1 で全部)")}">${t("編集の残り")}</th>
+      <th title="${t("書き込んだ変化のうち方向に沿わない成分の大きさ ÷ 消した成分の大きさ")}">${t("方向外 ÷ 消した成分")}</th>
+      <th title="${t("動かした 2 ビットのコードの数")}">${t("コード")}</th>
+      <th title="${t("比べ: llama.cpp の Q2_0 で量子化し直したとき / Q8_0 にしたときの編集の残り")}">${t("比べ Q2_0 / Q8_0")}</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${fb.length ? `<p class="note">⚠ ${t("Q8_0 にしたテンソル")}: ${esc(fb.join(" · "))}</p>` : ""}
+    ${x.path ? `<p class="muted note">${t("llama.cpp で使う: {cmd}", { cmd: `<code>llama-server -m ${esc(x.path)}</code>` })}</p>` : ""}
+    ${x.record ? `<p class="muted note mono">${esc(x.record)}</p>` : ""}`;
+}
+
 export class RecipePanel {
   constructor(root, recipe, { onOpen, onOpenHead, onOpenExpert, onChat, unitWords, directions, projDirections, headKind, nFF, onRunJob, keys, nLayer,
-                               onAdded, onReplaced, doseSpread, postNorm, inkling }) {
+                               onAdded, onReplaced, doseSpread, postNorm, inkling, hadamard }) {
+    this.hadamard = hadamard || (() => false);       // prism.hadamard のモデル(焼き込みは元の大きさのまま、auto が既定)
     this.root = root;
     this.inkling = () => (inkling ? inkling() : null);   // Inkling 2 の段の表(/api/model の inkling)。部品の名前に回を出す
     // 繰り返しの層の部品の印と説明(重みは 3 回で共有なので、書き換えは 3 回すべてに効く)
@@ -1046,7 +1072,7 @@ export class RecipePanel {
   }
 
   lxRequant() {
-    if (this.inkling()) return this.lx.requant ?? "auto";            // Inkling 2: 既定は元の型・元の大きさ(auto)
+    if (this.inkling() || this.hadamard()) return this.lx.requant ?? "auto";   // Inkling 2・prism.hadamard: 既定は元の型・元の大きさ(auto)
     const nk = this.r.keyed().length;
     const rq = this.lx.requant ?? (nk ? "auto" : "q8_0");
     return rq === "auto" && !nk ? "q8_0" : rq;
@@ -1063,20 +1089,20 @@ export class RecipePanel {
       <div class="rc-lx-row${bake ? "" : " off"}"><span class="muted" title="${t("空なら、いま読んでいるモデルにマージする。同じモデルの量子化していない GGUF(F16 / BF16)のパスを入れると、方向はこのモデルで作ったものを使い、そちらにマージする(GPU は使わない。少し誤差がある。LoRA 版との比較はできない)")}">${t("マージ先")}</span>
         <input id="lx-into" size="30" value="${esc(f.into)}" placeholder="${t("空ならいま読んでいるモデル")}" spellcheck="false"${dis}></div>
       <div class="rc-lx-row${bake ? "" : " off"}"><span class="muted" title="${t("書き換えたテンソルを何の型で書くか。Q8_0 は元より少し大きくなることがある、F16 はもっと大きい。下の「元の型に戻す」を使うとほぼ元の大きさ")}">${t("書き換えたテンソルの型")}</span>
-        <select id="lx-requant"${dis || (f.via_f16 ? " disabled" : "")}>${this.inkling() ? `<option value="auto"${rq === "auto" ? " selected" : ""}>${t("自動(元の型・元の大きさで書いて測り、編集が残らないテンソルと、方向に沿わない変化が大きい MLP 全体の層だけ Q8_0)")}</option><option value="keep"${rq === "keep" ? " selected" : ""}>${t("いつも元の型")}</option>`
-          : nk ? `<option value="auto"${rq === "auto" ? " selected" : ""}>${t("自動(Q8_0 は元のまま、ほかは F16)")}</option>` : ""}<option value="q8_0"${rq === "q8_0" ? " selected" : ""}>Q8_0</option><option value="f16"${rq === "f16" ? " selected" : ""}>F16</option>${this.inkling() ? "" : `<option value="keep"${rq === "keep" ? " selected" : ""}>${t("元と同じ(F16・BF16 のモデル)")}</option>`}</select>
+        <select id="lx-requant"${dis || (f.via_f16 ? " disabled" : "")}>${this.hadamard() ? `<option value="auto"${rq === "auto" ? " selected" : ""}>${t("自動(元の型・元の大きさで書いて測り、編集が残らないか方向に沿わない変化が大きいテンソルだけ Q8_0)")}</option><option value="keep"${rq === "keep" ? " selected" : ""}>${t("いつも元の型")}</option>` : this.inkling() ? `<option value="auto"${rq === "auto" ? " selected" : ""}>${t("自動(元の型・元の大きさで書いて測り、編集が残らないテンソルと、方向に沿わない変化が大きい MLP 全体の層だけ Q8_0)")}</option><option value="keep"${rq === "keep" ? " selected" : ""}>${t("いつも元の型")}</option>`
+          : nk ? `<option value="auto"${rq === "auto" ? " selected" : ""}>${t("自動(Q8_0 は元のまま、ほかは F16)")}</option>` : ""}<option value="q8_0"${rq === "q8_0" ? " selected" : ""}>Q8_0</option><option value="f16"${rq === "f16" ? " selected" : ""}>F16</option>${this.inkling() || this.hadamard() ? "" : `<option value="keep"${rq === "keep" ? " selected" : ""}>${t("元と同じ(F16・BF16 のモデル)")}</option>`}</select>
         <label title="${t("書き換えたテンソルを F16 で書いてから、llama-quantize で元の量子化の型に戻す(ファイルの大きさを元に近く保つ。低ビットの型は imatrix があると誤差が小さい)")}"><input type="checkbox" id="lx-viaf16"${f.via_f16 ? " checked" : ""}${dis}> ${t("元の量子化の型に戻す")}</label></div>
       ${bake && nk ? `<div class="rc-lx-row"><span class="muted note">${t("キーつきの書き込みを含むので、書き換えたテンソルの型の既定は「自動」: 元が Q8_0 のテンソルは Q8_0 のまま(F16 にすると計算方法が変わり、LoRA 版とかえってずれる)、それ以外は F16。Q8_0 のままでは編集の 1 割以上が丸めに消えるテンソルだけ F16(配るなら LoRA がおすすめ)")}</span></div>` : ""}
       ${bake && f.via_f16 ? `<div class="rc-lx-row"><span class="muted">llama-quantize</span><input id="lx-lq" size="28" value="${esc(f.llama_quantize)}" placeholder="${t("空なら GNE_LLAMA_QUANTIZE か PATH から探す")}" spellcheck="false">
         <span class="muted" title="${t("低ビットの型(IQ1・IQ2・IQ3_XXS)に戻すときは必須。空なら、モデルの隣の <モデル名>.imatrix.gguf / .imatrix.dat / imatrix.gguf を探して使う")}">imatrix</span><input id="lx-imatrix" size="22" value="${esc(f.imatrix)}" placeholder="${t("空ならモデルの隣を探す")}" spellcheck="false"></div>` : ""}
-      <div class="rc-lx-row${bake && !f.into.trim() ? "" : " off"}"><label title="${t("マージ版と LoRA 版で、方向への射影の値・最初のトークンの分布・最尤トークン・ppl が一致するかを確かめる(モデルを 2 回読むので時間がかかる)")}"><input type="checkbox" id="lx-verify"${f.verify ? " checked" : ""}${bake && !f.into.trim() ? "" : " disabled"}> ${t("LoRA 版と一致するか確かめる")}</label>
+      <div class="rc-lx-row${bake && !f.into.trim() && !this.hadamard() ? "" : " off"}"><label title="${t("マージ版と LoRA 版で、方向への射影の値・最初のトークンの分布・最尤トークン・ppl が一致するかを確かめる(モデルを 2 回読むので時間がかかる)")}"><input type="checkbox" id="lx-verify"${f.verify ? " checked" : ""}${bake && !f.into.trim() ? "" : " disabled"}> ${t("LoRA 版と一致するか確かめる")}</label>
         ${bake && f.verify && !f.into.trim() ? `<span class="muted">${t("対照集合")}</span><input id="lx-contrast" size="24" value="${esc(f.contrast)}" placeholder="${t("空なら方向を作った対照集合")}" spellcheck="false">` : ""}</div>
       <div class="rc-lx-row"><span class="muted" title="${t("書き出すファイルの名前(拡張子なし)。空ならレシピの名前から作る。保存先は <root>/export/")}">${t("ファイル名")}</span>
         <input id="lx-file" size="26" value="${esc(f.file)}" placeholder="${esc(this.lxDefaultStem())}" spellcheck="false"><span class="muted mono">${bake ? ".gguf" : ".lora.gguf"}</span></div>
       <div class="rc-lx-row"><label title="${t("gne が書く記録(gne.* のメタデータ: レシピ・ヘッド・強さ・方向のキー、名前の印、横の .headproj.json)を入れない。人に渡すファイル用。書いたあと、メタデータに手元のパスが残っていないかも確かめる")}"><input type="checkbox" id="lx-strip"${f.strip ? " checked" : ""}> ${t("gne の記録(メタデータ)を入れない(人に渡す用)")}</label></div>
       ${bake ? "" : `<div class="rc-lx-row"><span class="muted" title="${t("LoRA のファイルの中の名前の欄(general.name)。空なら「元のモデルの名前 gain レシピの名前」、記録を入れないときは adapter")}">${t("名前の欄")}</span>
         <input id="lx-adname" size="26" value="${esc(f.adapterName)}" placeholder="${f.strip ? "adapter" : ""}" spellcheck="false"></div>`}
-      <div class="rc-lx-row"><button class="main" id="lx-go">${t(bake ? "マージする" : "LoRA を書き出す")}</button>${bake && this.inkling()
+      <div class="rc-lx-row"><button class="main" id="lx-go">${t(bake ? "マージする" : "LoRA を書き出す")}</button>${bake && (this.inkling() || this.hadamard())
         ? ` <button class="small" id="lx-dry" title="${t("書かずに計算だけする: 型を変えるテンソルとその理由、元の大きさのまま書くテンソル、ファイルの増え方")}">${t("予定を計算する(書かない)")}</button>` : ""}
         <span class="muted note">${nk ? t("名前は上のレシピの名前(空なら headproj)。LoRA に入るユニット {n} 個(ヘッド {h}・キーつきの書き込み {k})", { n, h: n - nk, k: nk })
           : t("名前は上のレシピの名前(空なら headproj)。ヘッドのユニット {n} 個が入る", { n })}${nAdd ? ` · ${t("add のユニット {k} 個は入らない(cvec で書き出す)", { k: nAdd })}` : ""}${bake ? ` · ${t("マージはモデルを丸ごともう 1 つ書く(同じくらいのディスク・時間)")}` : ""}</span></div>
@@ -1141,7 +1167,7 @@ export class RecipePanel {
         if (f.imatrix.trim()) p.imatrix = f.imatrix.trim();
       } else p.requant = this.lxRequant();
       if (f.into.trim()) p.into = f.into.trim();
-      else if (f.verify && !this.inkling()) { p.verify = true; if (f.contrast.trim()) p.contrast = f.contrast.trim(); }   // Inkling 2: 欄を出していないので送らない
+      else if (f.verify && !this.inkling() && !this.hadamard()) { p.verify = true; if (f.contrast.trim()) p.contrast = f.contrast.trim(); }   // Inkling 2・prism.hadamard: 送らない
       if (dry) p.dry_run = true;
     }
     this.lxSet(`<p class="muted note">${t("ジョブを投げています…")}</p>`);
@@ -1165,6 +1191,7 @@ export class RecipePanel {
     }
     if (j.status !== "done") { this.lxSet(`<p class="err">${t("失敗")}: ${esc((j.error && j.error.message) || j.status)}</p>${j.error && j.error.hint ? `<p class="muted note">${esc(j.error.hint)}</p>` : ""}`); return; }
     const x = j.result || {}, mb = (x.bytes || 0) / 1e6;
+    if (Array.isArray(x.tensors)) { this.lxSet(hadamardBakeHTML(x)); return; }   // prism.hadamard の焼き込み(書いたか計算だけ)
     if (x.dry_run) {                                       // 書かずに計算だけ(Inkling 2): 予定と、テンソルごとの型・理由
       const rows = (x.modified || []).map((m) => {
         const fb = m.fallback || {}, why = fb.why === "off_direction"

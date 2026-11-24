@@ -47,6 +47,7 @@ class FastTensor:
     n_bytes: int
     data_offset: int
     _mm: np.memmap
+    hdmd: object = None       # prism.hadamard で入力の軸を回して保存した重み(hadamard.Hadamard。tensor_to_f32 が元の向きに戻す)
 
     @property
     def data(self) -> np.ndarray:
@@ -113,13 +114,21 @@ class FastGGUF:
                 off += 12
                 self.types[key] = (vtype, etype)
                 self.array_len[key] = count
+                full = key.startswith("prism.hadamard.")      # Hadamard で畳んだ重みの名前と符号は全部読む(hadamard.py)
                 if etype == GGUFValueType.STRING:
-                    off = self._skip_strings(buf, off, count)
+                    if full:
+                        vals = []
+                        for _ in range(count):
+                            v, off = self._str(buf, off)
+                            vals.append(v)
+                        self.values[key] = vals
+                    else:
+                        off = self._skip_strings(buf, off, count)
                 elif etype == GGUFValueType.ARRAY:
                     raise ValueError(f"{key}: 入れ子の配列には対応していません")
                 else:
                     size = np.dtype(_NP[etype]).itemsize * count
-                    if count <= _SMALL_ARRAY:
+                    if count <= _SMALL_ARRAY or full:
                         self.values[key] = np.frombuffer(buf, dtype=_NP[etype], count=count, offset=off).tolist()
                     off += size
             else:

@@ -3052,6 +3052,26 @@ def headproj_ablate(c: Common, holder: dict,
     return d, "\n".join(lines), 0
 
 
+def _hadamard_bake_lines(d: dict) -> list[str]:
+    """prism.hadamard の焼き込みの表示: テンソルごとの書き方・編集の残り方・方向に沿わない変化・動かしたコード、比べの数。"""
+    out = [(f"{d['path']}({d['bytes'] / 1e9:.2f} GB、" if d.get("path") else "書かずに計算だけ(--dry-run)、")
+           + ("元の大きさのまま(書き換えたテンソル以外はバイトのまま)" if d["same_size"] else f"{d['growth_bytes'] / 2**20:+.1f} MiB") + ")"]
+    for p in d["tensors"]:
+        if "edit_kept" not in p:
+            out.append(f"  {p['tensor']}: {p['type']} → {p['to']}({p['reason']}、{(p['bytes_to'] - p['bytes_from']) / 2**20:+.1f} MiB)")
+            continue
+        q2, q8 = p.get("llama_q2_0") or {}, p.get("q8_0") or {}
+        out.append(f"  {p['tensor']}: {p['type']} → {p['to']}"
+                   + (f"(Q8_0 にした理由: {p['fallback']}、{(p['bytes_to'] - p['bytes_from']) / 2**20:+.1f} MiB)" if p.get("fallback") else "")
+                   + f"  編集の残り {p['edit_kept']:.3f}、方向に沿わない変化 ÷ 消した成分 {p['off_over_removed']:.2f}、"
+                   f"コード {p['codes_changed']:,} 個(列 {p['columns_touched']})"
+                   + (f" | llama.cpp の Q2_0: {q2.get('edit_kept', float('nan')):.3f} / {q2.get('off_over_removed', float('nan')):.2f}" if q2 else "")
+                   + (f" | Q8_0: {q8.get('edit_kept', float('nan')):.3f} / {q8.get('off_over_removed', float('nan')):.2f}" if q8 else ""))
+    if d.get("record"):
+        out.append(f"記録: {d['record']}")
+    return out
+
+
 @gne_command(headproj_app, "export", "headproj export")
 def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Optional[list[str]] = _UNIT,
                     out: Optional[Path] = typer.Option(None, "--out", "-o", help="出力(既定 <root>/export/<レシピ名>.lora.gguf、--bake なら -headproj.gguf。keyed だけのレシピは <レシピ名>-keyed.lora.gguf / -keyed.gguf)"),
@@ -3078,14 +3098,17 @@ def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, u
         raise GneError("BAD_ARGS", "--in と --model が違うファイルです")
     s = holder["session"] = c.session(in_path)
     r = s.recipe(units=unit, path=recipe, default_direction=direction, direction_layer=direction_layer, default_key=key)
-    if dry_run and s.weights.inkling is None:
-        raise GneError("BAD_ARGS", "--dry-run は Inkling 2 の焼き込みだけです")
+    hd = s.weights.hadamard is not None and bake      # prism.hadamard(Ternary-Bonsai 2.5)の焼き込み
+    if dry_run and s.weights.inkling is None and not hd:
+        raise GneError("BAD_ARGS", "--dry-run は Inkling 2 と prism.hadamard のモデルの焼き込みだけです")
     out = None if dry_run else (out or s.default_export_path(r, bake=bake, kind="headproj"))
     d = s.headproj_export(r, out, bake=bake, requant=requant, via_f16=via_f16, imatrix=str(imatrix) if imatrix else None,
                           llama_quantize=llama_quantize, verify=verify, contrast=contrast, strip_meta=strip_meta, into=into,
                           lora_f16=lora_f16, name=name, **({"dry_run": True} if dry_run else {}))
     if s.weights.inkling is not None:                 # Inkling 2: テンソルごとの書き方と、ファイル・VRAM の増え方
         return d, "\n".join(_inkling_export_lines(d, bake)), 0
+    if hd:
+        return d, "\n".join(_hadamard_bake_lines(d)), 0
     lines = [f"{d['path']}({d['bytes'] / 1e6:.2f} MB、{'焼き込み' if bake else 'LoRA'}"
              + (f"、名前の欄 {d['general_name']!r}" if d.get("general_name") else "")
              + ("、gne の記録なし" if d.get("strip_meta") else "") + ")"]
