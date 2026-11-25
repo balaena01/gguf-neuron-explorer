@@ -126,7 +126,18 @@ def register(app: FastAPI, session, live) -> None:
                 raise GneError("BAD_ARGS", "max_tokens は 1〜4096 です")
             sampling = sampling_from(body, recipe)
             from ..chat import effort_value              # reasoning_effort(OpenAI と同じ名前)。テンプレートが使うときだけ
-            effort = effort_value(session.engine.chat_template, body.get("reasoning_effort"), strict=False)   # 使わないモデルでは無視
+            from ..think import template_thinks
+            ink = getattr(getattr(session, "weights", None), "inkling", None) is not None
+            think_on, think_eff = False, None
+            if not ink and template_thinks(session.engine.chat_template):
+                # <think> の形のモデル: 要求の enable_thinking(chat_template_kwargs か直下)に従い、無ければモデルの既定(think.py)
+                kw = body.get("chat_template_kwargs") or {}
+                want = kw.get("enable_thinking", body.get("enable_thinking")) if isinstance(kw, dict) else body.get("enable_thinking")
+                eff_req = (kw.get("reasoning_effort") if isinstance(kw, dict) else None) or body.get("reasoning_effort")
+                think_on, think_eff = session.think_mode(None if want is None else bool(want), eff_req if want is not False else None)
+                effort = None
+            else:
+                effort = effort_value(session.engine.chat_template, body.get("reasoning_effort"), strict=False)   # 使わないモデルでは無視
         except GneError as e:
             return _err(e)
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:12]}", int(time.time())
@@ -140,11 +151,9 @@ def register(app: FastAPI, session, live) -> None:
                     e = session.engine
                     vecs = session.vectors(recipe)[0] if recipe is not None else None
                     dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                    marks = None
-                    if getattr(getattr(session, "weights", None), "inkling", None) is not None:
-                        # Inkling 2: 思考(reasoning)は reasoning_content、回答は content に分ける(llama-server と同じ分け方、inkling.py)
-                        from ..inkling import ReplyMarks
-                        marks = ReplyMarks(e)
+                    # Inkling 2・思考あり: 思考(reasoning)は reasoning_content、回答は content に分ける(llama-server と同じ分け方)
+                    from ..think import reply_marks
+                    marks = reply_marks(session, think_on) if (ink or think_on) else None
 
                     def cb(_si, tok):
                         if stop.is_set():
@@ -158,7 +167,7 @@ def register(app: FastAPI, session, live) -> None:
                         if piece:
                             q.put(("delta", piece, "reasoning_content" if marks is not None and marks.open else "content"))
                     try:
-                        with e.with_template_vars(reasoning_effort=effort):
+                        with e.with_template_vars(reasoning_effort=effort), e.thinking(think_on if not ink else None, think_eff):
                             r, info = generate_when(e, e.steer_ctx(), msgs, vecs, w, max_tokens=max_tokens, on_token=cb,
                                                     lora=session.lora_for(recipe), sampling=sampling)
                     except _Stopped:

@@ -43,7 +43,8 @@ def answer_of(text: str, thinking: bool) -> str:
 
 def behave(session, prompts: list, *, lora=None, vectors=None, match: str | None = None, judge: str | None = None,
            labels: str = "R,P,C", max_tokens: int = 400, thinking: bool = False, temperature: float = 0.0,
-           seeds: list[int] | None = None, judge_tokens: int = 8, progress=None) -> dict:
+           seeds: list[int] | None = None, judge_tokens: int = 8, progress=None, reasoning_tokens: int = 0) -> dict:
+    """reasoning_tokens: 思考ありのとき、答えの max_tokens に足す思考の上限(gne behave の既定 1024。0 は前と同じく全体で max_tokens)。"""
     from .engine import Sampling
     from .evalx import _generate
     rx = re.compile(match) if match else None
@@ -72,7 +73,8 @@ def behave(session, prompts: list, *, lora=None, vectors=None, match: str | None
         sp = Sampling(temperature=temperature, seed=seed, presence_penalty=0.0, min_p=0.0) if temperature > 0 else None
         t0 = time.perf_counter()
         stage = f"behave: 種 {seed}" if len(seeds) > 1 else "behave"
-        outs = _generate(session, [(q, max_tokens) for q in prompts], vectors, lora, "all", lambda k, st=stage: tick(k, st),
+        budget = max_tokens + (int(reasoning_tokens) if thinking else 0)
+        outs = _generate(session, [(q, budget) for q in prompts], vectors, lora, "all", lambda k, st=stage: tick(k, st),
                          sampling=sp, thinking=thinking)
         if ink:
             from .inkling import ReplyMarks, answer_part, reasoning_tokens
@@ -96,7 +98,8 @@ def behave(session, prompts: list, *, lora=None, vectors=None, match: str | None
             idx = [k for k, r in enumerate(replies) if r["text"].strip()]
             items = [(judge.replace("{q}", q if isinstance(q, str) else json.dumps(q, ensure_ascii=False))
                       .replace("{a}", replies[k]["text"][:6000]), judge_tokens) for k in idx for q in [prompts[replies[k]["i"]]]]
-            got = _generate(session, items, None, None, "all", lambda k, st=stage: tick(k, f"{st}(判定)"))   # 読み手は介入なし・思考なし
+            got = _generate(session, items, None, None, "all", lambda k, st=stage: tick(k, f"{st}(判定)"),
+                            thinking=False)                                    # 読み手は介入なし・思考なし
             tick(len(replies) - len(idx), f"{stage}(判定)")                       # 空の返事は判定しない
             pat = re.compile(r"\b(" + "|".join(map(re.escape, labs)) + r")\b")
             for r in replies:
@@ -107,4 +110,5 @@ def behave(session, prompts: list, *, lora=None, vectors=None, match: str | None
             counts["labels"] = {x: sum(r["label"] == x for r in replies) for x in labs + ["N", "?"]}
         runs.append({"seed": seed, "counts": counts, "replies": replies, "seconds": time.perf_counter() - t0})
     return {"runs": runs, "n_prompts": len(prompts), "max_tokens": max_tokens, "thinking": thinking, "temperature": temperature,
+            **({"reasoning_tokens": int(reasoning_tokens)} if thinking and reasoning_tokens else {}),
             "match": match, "judge": bool(judge), "labels": labs}

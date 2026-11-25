@@ -69,7 +69,10 @@ def effort_choices(template: str | None) -> list[str] | None:
     if not template or "reasoning_effort" not in template:
         return None
     m = re.search(r"effort_map\s*=\s*\{([^}]*)\}", template)
-    return re.findall(r"[\"']([\w-]+)[\"']\s*:", m.group(1)) if m else []
+    if m:
+        return re.findall(r"[\"']([\w-]+)[\"']\s*:", m.group(1))
+    m = re.search(r"reasoning_effort\w*\s+not\s+in\s+\(([^)]*)\)", template)   # Qwen3 の形(Bonsai 2.5: xhigh / medium / low)
+    return re.findall(r"[\"']([\w-]+)[\"']", m.group(1)) if m else []
 
 
 def effort_value(template: str | None, value, *, strict: bool = True):
@@ -89,11 +92,14 @@ def effort_value(template: str | None, value, *, strict: bool = True):
     except (TypeError, ValueError):
         num = None
     if num is not None:
+        if choices and "effort_map" not in (template or ""):            # 名前だけを受けるテンプレート(数は受けない)
+            raise GneError("BAD_ARGS", f"reasoning_effort は {' / '.join(choices)} です({v!r})")
         if choices and not 0.0 <= num <= 0.99:
             raise GneError("BAD_ARGS", f"reasoning_effort の数は 0〜0.99 です({v})")
         return num
     if choices and v not in choices:
-        raise GneError("BAD_ARGS", f"reasoning_effort は {' / '.join(choices)} か 0〜0.99 の数です({v!r})")
+        raise GneError("BAD_ARGS", f"reasoning_effort は {' / '.join(choices)}" + (" か 0〜0.99 の数" if "effort_map" in (template or "") else "")
+                       + f" です({v!r})")
     return v
 
 
@@ -126,6 +132,8 @@ def chat_turn(session, state: ChatState, user: str, *, max_tokens: int = 256,
     ctx = e.steer_ctx()
     replies = []
     ink = getattr(getattr(session, "weights", None), "inkling", None) is not None    # Inkling 2: 思考の欄を <think> … </think> で見せる(inkling.py)
+    from .think import current, reasoning_count, reply_marks
+    think_on = (not ink) and current(e)[0]          # <think> の形のモデルを思考ありで描く(gne chat の既定。think.py)
     for i, col in enumerate(state.columns):
         state.histories[i].append({"role": "user", "content": user})
         vecs = session.vectors(col.recipe)[0] if col.recipe is not None else None
@@ -136,12 +144,11 @@ def chat_turn(session, state: ChatState, user: str, *, max_tokens: int = 256,
         if on_column:
             on_column(i, col)
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        marks = None
-        if ink:
-            from .inkling import ReplyMarks
-            marks = ReplyMarks(e)
+        marks = reply_marks(session, think_on) if (ink or think_on) else None
         cb = None
         think_n = [0]
+        if on_text is not None and think_on:          # 思考はテンプレートが開いた <think> の中から始まる
+            on_text(i, "(思考中…" if hide_reasoning else marks.LEAD)
         if on_text is not None:
             def cb(_si, tok, _i=i, _dec=dec):
                 mark = marks.piece(tok) if marks is not None else None
@@ -169,8 +176,8 @@ def chat_turn(session, state: ChatState, user: str, *, max_tokens: int = 256,
                 on_text(i, tail)
         text, content, rt = r.text, r.text, None
         if marks is not None:
-            from .inkling import answer_part, reasoning_tokens
-            rt = reasoning_tokens(marks, r.token_ids)
+            from .inkling import answer_part
+            rt = reasoning_count(marks, r.token_ids)
             text = marks.render(e, r.token_ids)
             content = answer_part(text)                # 履歴には回答だけ(思考の欄は入れない)
             if hide_reasoning:

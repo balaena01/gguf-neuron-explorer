@@ -28,3 +28,4 @@ llama.cpp の mainline(b11556 以降。Q2_0 と prism.hadamard を読む)を `LL
 
 - MTP の層(blk.64、Q4_0、畳まれていない)は本流で実行されないので、候補にも焼き込みにも入りません。
 - 実モデルのテスト: `GNE_TEST_BONSAI25=<GGUF>` と mainline の `LLAMA_CPP_LIB_PATH` で `tests/test_bonsai25.py`。
+- テンプレートは既定で思考する(reasoning_effort は xhigh / medium / low)。gne はこのモデルを既定で思考ありで描く([head-component-steering.md](head-component-steering.md) §3.10)。

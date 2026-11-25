@@ -42,14 +42,17 @@ const THINK_OPEN = "<think>\n", THINK_CLOSE = "\n</think>";
 // 答えの前に思考を書くモデル(Inkling 2)の返事: サーバは思考を <think> … </think> で囲んで送る → {think, answer, open(まだ思考の途中)}
 export function splitThink(text) {
   if (!text || !text.startsWith(THINK_OPEN)) return null;
-  const i = text.indexOf(THINK_CLOSE, THINK_OPEN.length);
+  // 閉じは "</think>" で探す(Inkling 2 の表示は "\n</think>\n\n"、<think> の形のモデルは自分で書いた改行 + </think>)
+  const close = THINK_CLOSE.trim(), i = text.indexOf(close, THINK_OPEN.length);
   if (i < 0) return { think: text.slice(THINK_OPEN.length), answer: "", open: true };
-  return { think: text.slice(THINK_OPEN.length, i), answer: text.slice(i + THINK_CLOSE.length).replace(/^\n+/, ""), open: false };
+  return { think: text.slice(THINK_OPEN.length, i).replace(/\n$/, ""), answer: text.slice(i + close.length).replace(/^\s+/, ""), open: false };
 }
 
 export class ChatPanel {
-  constructor({ recipe, onStatus, onAdded, plain, effortChoices, reasoningFirst }) {
+  constructor({ recipe, onStatus, onAdded, plain, effortChoices, reasoningFirst, thinkInfo }) {
     this.reasoningFirst = reasoningFirst || (() => false);   // 答えの前に思考を書くモデル(Inkling 2): 応答の長さの既定を長くする
+    this.thinkInfo = thinkInfo || (() => null);   // <think> の形のモデルの思考の切り替え({switch, default, effort_numeric}。無ければ null)
+    this.thinking = null;                  // 思考あり(null = モデルの既定。テンプレートが既定で思考する形なら思考あり)
     this.recipe = recipe;
     this.plain = plain || (() => false);   // 介入できないモデル(Inkling 2): 無介入の 1 列だけで話す
     this.effortChoices = effortChoices || (() => null);   // チャットテンプレートの reasoning_effort の名前(使わないテンプレートは null)
@@ -194,6 +197,9 @@ export class ChatPanel {
     } else if (this.reasoningFirst()) {                    // Inkling 2 のレシピのチャット: 反応を見るは使えない。答えの前に思考を書くので長めに
       this.mode = "writes";
       if (!this.plainInit) { this.plainInit = true; if (this.maxTokens === 128) this.maxTokens = 1024; }
+    } else if (this.thinkOn() && !this.thinkInit) {      // 思考ありの <think> の形のモデル: 答えの前に思考を書くので長めに
+      this.thinkInit = true;
+      if (this.maxTokens === 128) this.maxTokens = 1024;
     }
     this.el.innerHTML = `
       ${this.plain() ? `<p class="muted note">${esc(tr("レシピを当てずに 1 列で話します(思考は返事ごとに折りたたんで出します。「思考を表示」で全部開く)。レシピを当てて話すときは、レシピのタブの「会話する」から"))}</p>` : `
@@ -223,7 +229,8 @@ export class ChatPanel {
     const plain = this.plain();
     return `
       <div class="ch-tools">${plain ? "" : colSeg + amount}<span class="muted">${tr("応答の長さ")}</span><input id="ch-max" type="number" min="1" max="2048" value="${this.maxTokens}">${
-        plain || this.reasoningFirst() ? `<label class="muted" title="${tr("答えの前に書く思考の欄を、全部の返事で開いて出す(既定は閉じる。返事ごとにも開ける)")}"><input type="checkbox" id="ch-think"${this.showThinking ? " checked" : ""}> ${tr("思考を表示")}</label>` : ""}
+        this.thinkInfo() ? `<label class="muted" title="${tr("思考ありで話す(テンプレートの <think> を開く。履歴には答えだけを入れる)。既定はモデルの既定")}"><input type="checkbox" id="ch-thinking"${this.thinkOn() ? " checked" : ""}${this.busy ? " disabled" : ""}> ${tr("思考あり")}</label>` : ""}${
+        plain || this.reasoningFirst() || this.thinkOn() ? `<label class="muted" title="${tr("答えの前に書く思考の欄を、全部の返事で開いて出す(既定は閉じる。返事ごとにも開ける)")}"><input type="checkbox" id="ch-think"${this.showThinking ? " checked" : ""}> ${tr("思考を表示")}</label>` : ""}
         <span class="muted"${plain ? ' hidden' : ""} title="${tr("足す位置: all = 全位置 / gen = 生成中だけ(プロンプトの理解を壊さない)/ assistant = assistant の発話だけ / skip-replies = 過去の応答以外(過去の応答は素のまま読む)/ after = 出力にその文字列が出てから / ramp = 倍率を a から b へ変える")}">${tr("足す位置")}</span><select id="ch-when"${plain ? " hidden" : ""}>${
           WHEN.map(([w, l]) => `<option value="${w}"${this.when === w ? " selected" : ""}>${tr(l)}</option>`).join("")}</select>${
           this.when === "after" || this.when === "ramp" ? `<input id="ch-when-x" size="8" value="${esc(this.whenArg)}" placeholder="${this.when === "after" ? tr("結論:") : "1.5-0.5"}">` : ""}</div>
@@ -246,10 +253,14 @@ export class ChatPanel {
   effortHTML() {
     const ch = this.effortChoices();
     if (ch === null || ch === undefined) return "";
-    const title = tr("チャットテンプレートに渡す思考の量(reasoning_effort)。空はテンプレートの既定。名前のほかに 0〜0.99 の数も書ける");
+    const ti = this.thinkInfo();
+    if (ti && !this.thinkOn()) return "";                  // <think> の形のモデル: 思考の量は思考ありのときだけ
+    const num = !ti || ti.effort_numeric;                  // 数(0〜0.99)を受けるテンプレートだけ数の欄を出す
+    const title = num ? tr("チャットテンプレートに渡す思考の量(reasoning_effort)。空はテンプレートの既定。名前のほかに 0〜0.99 の数も書ける")
+      : tr("チャットテンプレートに渡す思考の量(reasoning_effort)。空はテンプレートの既定");
     const field = ch.length
       ? `<select id="ch-effort">${[["", tr("テンプレートの既定")], ...ch.map((x) => [x, x])].map(([v, l]) => `<option value="${esc(v)}"${v === this.effort ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`
-        + `<input id="ch-effort-num" size="5" placeholder="0〜0.99" value="${ch.includes(this.effort) ? "" : esc(this.effort)}">`
+        + (num ? `<input id="ch-effort-num" size="5" placeholder="0〜0.99" value="${ch.includes(this.effort) ? "" : esc(this.effort)}">` : "")
       : `<input id="ch-effort-num" size="8" value="${esc(this.effort)}">`;
     return `<div class="ch-tools"><span class="muted" title="${title}">${tr("思考の量")}</span>${field}</div>`;
   }
@@ -293,11 +304,21 @@ export class ChatPanel {
     this.onAdded();
   }
 
+  // 思考ありで話すか(<think> の形のモデル)。切り替えの無いモデルは false
+  thinkOn() {
+    const ti = this.thinkInfo();
+    if (!ti) return false;
+    return this.thinking === null ? !!ti.default : !!this.thinking;
+  }
+
+  // 返事の思考の欄を折りたたむか(Inkling 2 と <think> の形のモデル。<think> で始まる返事だけを分ける)
+  foldable() { return this.reasoningFirst() || !!this.thinkInfo(); }
+
   cellHTML(t, ci) {
     const f = t.finish[ci];
     const badge = f === "length" ? `<span class="badge" title="${tr("max_tokens で打ち切り")}">${tr("打ち切り")}</span>` : f === "stopped" ? `<span class="badge">${tr("止めた")}</span>` : "";
     const cur = this.busy && t === this.turns[this.turns.length - 1] && this.activeCol === ci ? `<span class="caret">▍</span>` : "";
-    const sp = this.reasoningFirst() ? splitThink(t.replies[ci]) : null;     // 思考の欄を分けるのは Inkling 2 だけ(ほかのモデルはそのまま)
+    const sp = this.foldable() ? splitThink(t.replies[ci]) : null;     // 思考の欄を分けるのは Inkling 2 と <think> の形のモデル(ほかはそのまま)
     if (!sp) return `${badge}<div class="txt">${esc(t.replies[ci])}${cur}</div>`;
     // 思考の欄は折りたたむ(返事ごとに開ける。「思考を表示」で全部開く)。見えるのは回答
     const n = (t.thinkTokens || {})[ci] || 0;
@@ -335,6 +356,8 @@ export class ChatPanel {
       });
     }
     $("#ch-max").addEventListener("change", (ev) => { this.maxTokens = Math.max(1, Math.min(2048, +ev.target.value || 128)); });
+    const tk = $("#ch-thinking");
+    if (tk) tk.addEventListener("change", (ev) => { this.thinking = ev.target.checked; this.render(); });   // 思考あり(次の発話から)
     const th = $("#ch-think");
     if (th) th.addEventListener("change", (ev) => {                 // 思考を表示: 全部の返事の思考の欄を開く・閉じる
       this.showThinking = ev.target.checked;
@@ -411,7 +434,7 @@ export class ChatPanel {
   }
 
   speakReply(text) {
-    const sp = this.reasoningFirst() ? splitThink(text) : null;   // 思考の欄は読み上げない
+    const sp = this.foldable() ? splitThink(text) : null;   // 思考の欄は読み上げない
     if (sp) text = sp.answer;
     if (!this.speak || !text || !window.speechSynthesis) return;
     const u = new SpeechSynthesisUtterance(text);
@@ -444,7 +467,8 @@ export class ChatPanel {
       ...sp.body,
       when: this.whenSpec(),
       ...(this.system ? { system: this.system } : {}),
-      ...(this.effort !== "" && this.effortChoices() !== null ? { reasoning_effort: this.effort } : {}),
+      ...(this.effort !== "" && this.effortChoices() !== null && (!this.thinkInfo() || this.thinkOn()) ? { reasoning_effort: this.effort } : {}),
+      ...(this.thinkInfo() ? { thinking: this.thinkOn() } : {}),
       columns: cols.map((c, ci) => ({
         label: c.label, units: c.units, ...(c.ablate ? { ablate: c.ablate } : {}),
         ...(this.target === "recipe" ? { proj_correction: this.recipe.projCorrection } : {}),   // 射影の補正(v0.9.0)
@@ -464,7 +488,7 @@ export class ChatPanel {
         } else if (ev.type === "column") { const old = this.activeCol; this.activeCol = ev.col; if (old !== null) paint(old); paint(ev.col); }
         else if (ev.type === "text") {
           turn.replies[ev.col] += ev.text;
-          const st = this.reasoningFirst() ? splitThink(turn.replies[ev.col]) : null;
+          const st = this.foldable() ? splitThink(turn.replies[ev.col]) : null;
           if (st && st.open) { turn.thinkTokens = turn.thinkTokens || {}; turn.thinkTokens[ev.col] = (turn.thinkTokens[ev.col] || 0) + 1; }   // 生成中は断片の数(ほぼトークン数)
           paint(ev.col);
         }

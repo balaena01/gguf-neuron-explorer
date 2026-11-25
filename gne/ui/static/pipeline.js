@@ -20,7 +20,7 @@ const NAME_RE = /^[\w.-]+$/;
 const PIPE_KEYS = ["positions", "score_positions", "target", "n_heads", "hard", "top_layers", "max_examples", "s_max", "direction_layer", "resume", "name",
                    "rank", "unit_kinds", "verify_top", "verify_sample", "verify_mode", "n_units", "check_replies", "check_tokens",
                    "score_layers", "select_layer", "candidate_layers", "always_layers", "include_score_layers", "same_reply", "loop_direction", "holdout",
-                   "strength", "from_direction"];
+                   "strength", "from_direction", "thinking", "reasoning_effort"];
 const DRAFT = "gne.pipeline.draft";               // 入力欄の下書き(このブラウザだけ)
 // 設定の欄 → ジョブの引数(spec の pipeline に値があれば、読み込んだときに欄に入れる)
 const FIELDS = [["target", "#pp-target"], ["n_heads", "#pp-nheads"], ["max_examples", "#pp-mx"], ["positions", "#pp-pos"],
@@ -211,7 +211,9 @@ function dChart(layers, base, best) {
 
 export class PipelinePanel {
   constructor(root, { onRun, onShowDirection, onOpenHead, onOpenNeuron, onLoadProj, onEval, onOverlay, onOpenCandidates, isLoop, writesBlocked,
-                      inkling, onChatProj, recipeHas, onAddUnit, onRemoveUnit, onAddUnits } = {}) {
+                      inkling, onChatProj, recipeHas, onAddUnit, onRemoveUnit, onAddUnits, thinkInfo, effortChoices } = {}) {
+    this.thinkInfo = thinkInfo || (() => null);  // <think> の形のモデルの思考の切り替え({switch, default, effort_numeric})。無ければ null
+    this.effortChoices = effortChoices || (() => null);   // チャットテンプレートの reasoning_effort の名前
     // 候補を 1 個ずつレシピに足す(v0.10.1): (行) → { in: 同じ方向の行があるか, other: 別の方向の行の方向 }、足す・外す・組の足りない部品を足す
     this.recipeHas = recipeHas || (() => ({ in: null, other: [] }));
     this.onAddUnit = onAddUnit || (() => "added");
@@ -292,6 +294,7 @@ export class PipelinePanel {
       <div id="pp-result"></div>`;
     this.$ = (s) => root.querySelector(s);
     this.inklingForm();
+    this.thinkForm();
     const ta = this.$("#pp-text");
     try { ta.value = localStorage.getItem(DRAFT) || ""; } catch { /* 下書きが無くても使える */ }
     ta.addEventListener("input", () => this.check());
@@ -338,6 +341,63 @@ export class PipelinePanel {
   }
 
   $$(s) { return [...this.root.querySelectorAll(s)]; }
+
+  // <think> の形のモデル: 「思考あり」の欄(既定はモデルの既定)と思考の量、思考ありのときの位置の選択
+  // 思考あり・思考の量の欄に値を入れる(記録が無ければ def)。位置の選択肢を入れ替えてから、記録の位置を選び直す
+  setThink(v, eff, def, positions) {
+    const box = this.$("#pp-think");
+    if (!box) return;
+    const want = positions ? String(positions) : this.$("#pp-pos").value;
+    box.checked = v === undefined || v === null ? !!def : !!v;
+    const ef = this.$("#pp-effort");
+    if (ef) ef.value = eff ? String(eff) : "";
+    this.thinkFields();
+    const pos = this.$("#pp-pos");
+    if ([...pos.options].some((o) => o.value === want)) pos.value = want;
+    else if (String(want).startsWith("after:")) { pos.value = "after"; this.$("#pp-pos-re").value = want.slice(6); }
+    this.$("#pp-pos-re-l").hidden = pos.value !== "after";
+  }
+  // 結果の見出しの思考の有無(<think> の形のモデル。前の版の結果は記録が無いので思考なし)
+  thinkText(d) {
+    const th = d.thinking || (d.settings && d.settings.thinking !== undefined ? { on: d.settings.thinking, effort: d.settings.reasoning_effort } : null);
+    if (!th && !this.thinkInfo()) return "";
+    if (!th) return ` · ${t("思考なし(前の版の結果)")}`;
+    return th.on ? ` · ${t("思考あり")}${th.effort ? ` (${esc(th.effort)})` : ""}` : ` · ${t("思考なし")}`;
+  }
+  thinkDefault() { const ti = this.thinkInfo(); return !!(ti && ti.default); }
+  thinkForm() {
+    const ti = this.thinkInfo();
+    if (!ti || this.inkling()) return;
+    const pos = this.$("#pp-pos"), ch = this.effortChoices() || [];
+    pos.closest("label").insertAdjacentHTML("beforebegin",
+      `<label class="muted" title="${t("思考ありで描いて作る(方向・順位づけ・確かめ・配分・応答の確かめを全部同じ描き方で)。外すと思考なしで作る(前の版と同じ)")}"><input type="checkbox" id="pp-think"${this.thinkDefault() ? " checked" : ""}> ${t("思考あり")}</label>`
+      + (ch.length ? `<label class="muted" id="pp-effort-l" title="${t("チャットテンプレートに渡す思考の量(reasoning_effort)。空はテンプレートの既定")}">${t("思考の量")} <select id="pp-effort">${
+        [["", t("テンプレートの既定")], ...ch.map((x) => [x, x])].map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select></label>` : ""));
+    pos.closest("label").insertAdjacentHTML("afterend", `<label class="muted" id="pp-pos-re-l" hidden>${t("正規表現")} <input id="pp-pos-re" size="10" spellcheck="false" placeholder="[.!?]"></label>`
+      + `<p class="muted note" id="pp-think-note"></p>`);
+    this.$("#pp-think").addEventListener("change", () => this.thinkFields());
+    pos.addEventListener("change", () => { this.$("#pp-pos-re-l").hidden = pos.value !== "after"; });
+    this.thinkFields();
+  }
+  thinkFields() {
+    const box = this.$("#pp-think");
+    if (!box) return;
+    const on = box.checked, pos = this.$("#pp-pos"), cur = pos.value;
+    const opts = on ? [["last", t("質問の最後 = 開いた <think>(既定)")], ["answer", t("答えの始まり(</think> の後)")], ["response", t("答えのトークン全部")],
+                       ["reasoning", t("思考のトークン全部")], ["after", t("答えの中の一致の直後(正規表現)")]]
+      : [["last", t("質問の最後")], ["response", t("応答(遅い)")]];
+    pos.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+    pos.value = opts.some(([v]) => v === cur) ? cur : "last";
+    pos.closest("label").title = on
+      ? t("方向を作り、射影の値を測る位置(思考ありでは測る位置も同じ)。質問の最後は、テンプレートが開いた <think> の行(思考が始まる位置)。答えの始まり・答えのトークン・思考のトークン・一致の直後は、書き換える前のモデルに返事を書かせてから読むので遅い(思考 1024 トークンまで。思考の途中で切れた返事は外す)")
+      : t("方向を作る位置。last = 質問の最後のトークン、response = 応答を書かせてその位置(遅い)");
+    this.$("#pp-pos-re-l").hidden = pos.value !== "after";
+    const ef = this.$("#pp-effort-l");
+    if (ef) ef.hidden = !on;
+    this.$("#pp-think-note").textContent = this.thinkDefault()
+      ? (on ? t("このモデルのテンプレートは既定で思考するので、思考ありで作ります(外すと思考なしで作る。前の版と同じ)") : t("思考なしで作ります(このモデルは既定では思考します)"))
+      : (on ? t("思考ありで作ります(このモデルのテンプレートの既定は思考なし)") : "");
+  }
 
   // Inkling 2: 位置の選択(答えの始まりなど)、使えない欄(止めて選ぶ・質問を分ける・ループの方向・作り済みの方向)を止め、このモデル用の既定を入れる
   inklingForm() {
@@ -423,6 +483,7 @@ export class PipelinePanel {
         if (k === "from_direction") this.setFromDir(pipe && pipe[k] ? String(pipe[k]) : "");
         else setField(this.$(sel), pipe ? pipe[k] : undefined, DEFAULTS[k]);
       }
+      this.setThink(pipe ? pipe.thinking : undefined, pipe ? pipe.reasoning_effort : undefined, this.thinkDefault(), pipe ? pipe.positions : undefined);
       this.rankFields();
     }
     this.$("#pp-go").disabled = !c.spec || c.errors.length > 0;
@@ -517,7 +578,13 @@ export class PipelinePanel {
     const hard = num("#pp-hard", 1);
     if (hard === null) { this.status(t("残りやすい質問の数は 1 以上の整数で"), true); return null; }
     const p = { spec: c.spec, max_examples: mx, positions: this.$("#pp-pos").value, hard };
-    if (this.inkling() && p.positions === "after") {                  // Inkling 2: 答えの中の一致の直後
+    const thinkBox = this.$("#pp-think");
+    if (thinkBox) {                                                    // <think> の形のモデル: 思考あり / なし(省かずに送る)と思考の量
+      p.thinking = thinkBox.checked;
+      const ef = this.$("#pp-effort");
+      if (thinkBox.checked && ef && ef.value) p.reasoning_effort = ef.value;
+    }
+    if ((this.inkling() || (thinkBox && thinkBox.checked)) && p.positions === "after") {   // Inkling 2・思考あり: 答えの中の一致の直後
       const re = this.$("#pp-pos-re").value;
       if (!re) { this.status(t("正規表現を入れてください(例 [.!?])"), true); return null; }
       p.positions = `after:${re}`;
@@ -713,6 +780,7 @@ export class PipelinePanel {
         const st = d.settings || {};
         // その実行の設定を欄に入れる(rank causal の結果には writes の設定が無いので、それらの欄は既定に戻す)
         for (const [k, sel] of FIELDS) setField(this.$(sel), st[k] === undefined && k === "rank" ? "causal" : st[k], DEFAULTS[k]);
+        this.setThink(st.thinking, st.reasoning_effort, false, st.positions);   // 前の版の結果(記録が無い)は思考なしで作ったもの
         this.rankFields();
         this.$("#pp-text").scrollIntoView({ block: "center" });
       });
@@ -1024,14 +1092,14 @@ export class PipelinePanel {
         ${nu.direction ? `<p class="note">${t("使った質問: 方向 A {da} / B {db}、測る段 A {ma} / B {mb}(対照集合 A {na} / B {nb} から、側ごとに最大 {mx} 問を等間隔に)", {
           da: nu.direction.A, db: nu.direction.B, ma: nu.measure.A, mb: nu.measure.B, na: nu.total.A, nb: nu.total.B, mx: nu.max_examples ?? "—" })}</p>` : ""}
         ${noteHTML(t("A と B で同じ質問を読ませ、段ごとに MLP が読む入力の平均の差を方向にします(層 6〜17 は 3 回目の段、繰り返しのゲートの後)。部品の射影の基準はその層の最後の段の方向です。組は「最後に混ぜた出力」で A 側の値を下げるように作ります。"), "muted note")}
-        <p class="note mono">positions ${esc(dir.positions || "—")} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"}${
+        <p class="note mono">positions ${esc(dir.positions || "—")}${this.thinkText(d)} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"}${
           (sk.A || sk.B) ? ` · ${t("答えの始まりが無く読めなかった会話")} A ${sk.A || 0} / B ${sk.B || 0}` : ""}</p>
         ${ink.position_kind === "last" ? `<p class="note">${t("このモデルは答えの前に必ず思考を書きます。質問の最後のトークンで作った方向は、思考と答えを書く位置では差が小さくなることがあります。答えの口調や書き方を狙うときは「答えの始まり」か「答えのトークン全部」も試してください")}</p>` : ""}
         <table class="tbl pp-tbl"><tr><th class="l">${t("測る点")}</th><th>A</th><th>B</th><th>A − B</th></tr>${rows}</table></section>`;
     }
     return `<section class="pp-stage"><h4>${t("1. 方向と基準層")}</h4>
       ${noteHTML(t("A と B で同じ質問を読ませ、層ごとに残差の平均の差を方向にします(質問は全部使う)。cohen_d は、A と B の射影の値(残差 · 方向)がどれだけ離れているか。いちばん離れる層を基準層として記録します。"), "muted note")}
-      <p class="note mono">${t("基準層")} <b>L${sc.base_layer ?? "—"}</b> · ${t("cohen_d 最大")} L${sc.best_layer ?? "—"} · positions ${esc(dir.positions || "—")} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"} · ${
+      <p class="note mono">${t("基準層")} <b>L${sc.base_layer ?? "—"}</b> · ${t("cohen_d 最大")} L${sc.best_layer ?? "—"} · positions ${esc(dir.positions || "—")}${this.thinkText(d)} · ${t("方向を作った例")} A ${nr.A ?? "—"} / B ${nr.B ?? "—"} · ${
         t("射影の値を測った例")} A ${(sc.n || {}).A ?? "—"} / B ${(sc.n || {}).B ?? "—"}</p>
       ${dChart(sc.layers, sc.base_layer, sc.best_layer)}
       <p class="muted note">${t("棒 = 層ごとの cohen_d(白 = 基準層、緑 = cohen_d 最大)。棒にマウスを当てると値。")}</p></section>`;

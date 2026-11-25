@@ -118,10 +118,17 @@ def _zero_direction_layers(builder, ds, layers) -> list[int]:
     return out
 
 
-def measure_writes(session, ds, cs, *, select_layer: int, positions: str = "last", subset: str = "all",
-                   max_examples: int | None = None, kinds=KINDS, direction_layer: str = "own", top_q: int = 256,
-                   candidate_layers: list[int] | None = None, loop_direction: str = "first",
-                   keep_q: bool = False, progress=None) -> tuple[dict, dict]:
+def measure_writes(session, ds, cs, **kw) -> tuple[dict, dict]:
+    """_measure_writes(思考ありの返事の位置では、捕捉の 1 本の長さを測る間だけ上げる。think.capture_room)。"""
+    import contextlib
+    with contextlib.ExitStack() as stack:
+        return _measure_writes(session, ds, cs, _stack=stack, **kw)
+
+
+def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "last", subset: str = "all",
+                    max_examples: int | None = None, kinds=KINDS, direction_layer: str = "own", top_q: int = 256,
+                    candidate_layers: list[int] | None = None, loop_direction: str = "first",
+                    keep_q: bool = False, progress=None, _stack=None) -> tuple[dict, dict]:
     """部品ごとの書き込み(と層ごとの更新のベクトル)を測る。戻り値 (まとめ, 保存する配列)。candidate_layers を渡すと、
     順位に入れる部品をその層のものに絞る(層ごとの更新のベクトルは全部の層で測る)。loop_direction は unit_layers。
     keep_q なら、質問ごと・層ごとの更新(注意の出力全体と MLP の出力全体)も q_* の配列で返す(gne heads geometry の材料。
@@ -164,6 +171,9 @@ def measure_writes(session, ds, cs, *, select_layer: int, positions: str = "last
         if not hl and not nl:
             raise GneError("BAD_ARGS", f"candidate_layers に、選ぶ層 L{S} より前の部品のある層がありません")
     exec_layers = list(range(n_layer - 1))               # 最後の層は行が間引かれるので測れない
+    from .think import capture_room, is_reply_position
+    if sc.think[0] and is_reply_position(positions):     # 思考ありの返事の位置: 質問 + 思考 + 答えを 1 本で捕まえる(512 を超える)
+        _stack.enter_context(capture_room(e, max(len(ids) for s_ in "AB" for ids, _ in sc.items[s_])))
     # 捕まえる名前
     items = {s: [(ids, rows) for ids, rows in sc.items[s] if len(ids) <= e.probe_ubatch] for s in "AB"}
     skipped = {s: len(sc.items[s]) - len(items[s]) for s in "AB"}

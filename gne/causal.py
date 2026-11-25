@@ -186,6 +186,16 @@ def screen_layers(session, ds, cs, *, mode: str = "ablate", layers=None, score_l
 # --- 直接の寄与 ------------------------------------------------------------------------------------------
 
 def head_contrib(st: Setup, heads: list[tuple[int, int]], *, chunk: int = 4) -> dict[tuple[int, int], dict[str, float]]:
+    """_head_contrib(思考ありの返事の位置では、捕捉の 1 本の長さを測る間だけ上げる。think.capture_room)。"""
+    from .think import capture_room, is_reply_position
+    sc = st.scorer
+    if getattr(sc, "think", (False, None))[0] and is_reply_position(sc.positions):
+        with capture_room(st.session.engine, max(len(ids) for ids, _ in sc.items["A"])):
+            return _head_contrib(st, heads, chunk=chunk)
+    return _head_contrib(st, heads, chunk=chunk)
+
+
+def _head_contrib(st: Setup, heads: list[tuple[int, int]], *, chunk: int = 4) -> dict[tuple[int, int], dict[str, float]]:
     """無介入の A 側で、ヘッドが書く r̂_Sᵀ W[:, blk_h] x_h の平均(層 S ごと。S より後ろのヘッドは 0)。注意の出力のあとに
     正規化がある層(v0.9.0)は、残差に入る分 (γ ⊙ r̂_S)ᵀ W[:, blk_h] x_h / rms_t(rms_t はトークン t の層全体の書き込みの rms)。"""
     from .attn import capture_attention

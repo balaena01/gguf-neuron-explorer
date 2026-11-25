@@ -85,7 +85,7 @@ class DirectionSet:
         scale = {int(k[6:]): z[k] for k in z.files if k.startswith("scale_")}
         meta = {k: (z[k].item() if z[k].ndim == 0 else z[k].tolist()) for k in
                 ("method", "positions", "contrast_sha", "source", "n_rows_A", "n_rows_B", "base_layer", "base_positions",
-                 "same_reply", "stack_layers", "stack_read")
+                 "same_reply", "stack_layers", "stack_read", "thinking", "reasoning_effort", "n_skipped_A", "n_skipped_B")
                 if k in z.files}
         segments = [str(x) for x in z["segments"].tolist()] if "segments" in z.files else []
         seg = {i: {int(L): z[f"seg{i}_layer_{L}"].astype(np.float32) for L in z["layers"] if f"seg{i}_layer_{L}" in z.files}
@@ -146,9 +146,14 @@ def segment_of(segs: list[tuple[int, int | None]], k: int) -> int | None:
     return None
 
 
-def save_directions(path: Path, cr, cs: ContrastSet, source: str) -> None:
+def save_directions(path: Path, cr, cs: ContrastSet, source: str, think: tuple | None = None) -> None:
+    """think: 方向を作ったときの描き方 (思考あり, effort)。思考ありのときだけ記録する(前の版の方向と同じ項目のまま)。"""
     Ls = sorted(cr.directions)
     extra = {}
+    if think is not None and think[0]:
+        extra["thinking"] = True
+        if think[1] is not None:
+            extra["reasoning_effort"] = str(think[1])
     segs = getattr(cr, "segments", None)
     if segs:                                            # 区切りつきの方向は別の項目に持つ(layer_L は今までどおり全位置の平均)
         extra["segments"] = np.array([segment_text(s) for s in segs])
@@ -159,6 +164,9 @@ def save_directions(path: Path, cr, cs: ContrastSet, source: str) -> None:
             if getattr(cr, "stack_fast", False):        # 既定の読み方で作った方向のファイルは今までと同じ項目のまま
                 extra["stack_read"] = "fast"
     extra["same_reply"] = bool(getattr(cr, "same_reply", False))
+    sk = getattr(cr, "skipped", None)
+    if sk:                                              # 思考ありの返事の位置: 思考の途中で上限に届いて外した返事の数
+        extra["n_skipped_A"], extra["n_skipped_B"] = int(sk.get("A", 0)), int(sk.get("B", 0))
     U = np.stack([cr.directions[L] / max(float(np.linalg.norm(cr.directions[L])), 1e-30) for L in Ls])
     np.savez(path, layers=np.array(Ls, dtype=np.int32), **{f"layer_{L}": cr.directions[L] for L in Ls},
              **{f"scale_{L}": cr.scale[L] for L in Ls}, **{f"act_{L}": a for L, a in (cr.act_diff or {}).items()},
@@ -166,6 +174,54 @@ def save_directions(path: Path, cr, cs: ContrastSet, source: str) -> None:
              cos=(U @ U.T).astype(np.float32),
              method=cr.method, positions=cr.positions, contrast_sha=cs.sha, source=source,
              n_rows_A=cr.n_rows["A"], n_rows_B=cr.n_rows["B"], **extra)
+
+
+def think_reply_directions(session, cs: ContrastSet, positions: str, *, max_examples: int | None = None, progress=None):
+    """思考ありの返事の位置(answer / response / reasoning / after:<正規表現>)の方向: 層ごとに、その位置の残差の A 側の平均 −
+    B 側の平均(think.py)。返事は書き換える前のモデル(側のレシピがあればそれを当てたモデル)の greedy の返事を使い回す
+    (inkling_pipeline.contrast_items)。思考の途中で上限に届いた返事は外し、その数を n_skipped_* に残す。最後の層は位置が
+    間引かれるので入れない。engine.thinking() の中で呼ぶ。"""
+    from .capture import Capture
+    from .inkling_pipeline import contrast_items, run_with
+    from .reverse import ContrastResult
+    from .think import ThinkFormat
+    e = session.engine
+    ci = contrast_items(session, cs, positions, max_examples=max_examples, progress=progress, fmt=ThinkFormat(e))
+    Ls = list(range(session.weights.n_main - 1))
+    cap = Capture()
+    names = {f"l_out-{L}": L for L in Ls}
+    need = max(len(ids) for sd in "AB" for ids, _ in ci["items"][sd])
+    rd = type("R", (), {})()
+    rd.e, rd.cap, rd.need = e, cap, need
+    sums = {sd: {L: None for L in Ls} for sd in "AB"}
+    sq = {L: None for L in Ls}
+    n_rows = {"A": 0, "B": 0}
+    tot, done = sum(len(ci["items"][sd]) for sd in "AB"), 0
+    for sd in "AB":
+        side = ci["sides"].get(sd) if isinstance(ci["sides"], dict) else None
+        vecs, lora = side if isinstance(side, tuple) else (None, side)
+        for ids, rows in ci["items"][sd]:
+            e.set_cvec(e.probe_ctx(cap, need=need), vecs or None)
+            got = run_with(rd, ids, lambda nm: nm in names, lora)
+            for nm, L in names.items():
+                x = got[nm][rows].astype(np.float64)
+                v = x.mean(axis=0)                           # 会話ごとの平均を足す(会話の重みをそろえる)
+                sums[sd][L] = v if sums[sd][L] is None else sums[sd][L] + v
+                q = (x * x).sum(axis=0)
+                sq[L] = q if sq[L] is None else sq[L] + q
+            n_rows[sd] += len(rows)
+            done += 1
+            if progress:
+                progress(done, tot, "思考あり: 方向")
+        e.set_cvec(e.probe_ctx(cap, need=need), None)
+    nA, nB = len(ci["items"]["A"]), len(ci["items"]["B"])
+    D = {L: (sums["A"][L] / nA - sums["B"][L] / nB).astype(np.float32) for L in Ls}
+    mean = {L: (sums["A"][L] + sums["B"][L]) / (nA + nB) for L in Ls}
+    scale = {L: np.sqrt(np.maximum(sq[L] / max(n_rows["A"] + n_rows["B"], 1) - mean[L] ** 2, 0)).astype(np.float32) for L in Ls}
+    cr = ContrastResult(D, {}, "mean_diff", str(positions), n_rows, scale)
+    cr.skipped = ci["skipped"]
+    cr.n_items = {"A": nA, "B": nB}
+    return cr
 
 
 def zero_length_layers(ds) -> list[int]:
@@ -448,7 +504,7 @@ def behavior(session, cs: ContrastSet, val: Validate, recipe, *, max_tokens: int
     max_examples で質問を等間隔に間引く。with_kl=False なら KL を測らない(B 側を読まない)。
     Inkling 2 では思考の後の回答で判定する(evalx.gen_answers、思考の上限 reasoning)。最初のトークンの KL は思考の始まりを
     読むだけなので測らない。"""
-    from .evalx import INK_REASONING, _generate, gen_answers, is_inkling
+    from .evalx import INK_REASONING, _generate, gen_answers, reasons
     rx = re.compile(val.match, re.IGNORECASE) if val.match else None
     from .reverse import combine, side_interventions
     vecs = session.vectors(recipe)[0] if recipe is not None else None
@@ -456,7 +512,7 @@ def behavior(session, cs: ContrastSet, val: Validate, recipe, *, max_tokens: int
     ivs = side_interventions(session, cs) if cs.has_recipes else {"A": (None, None), "B": (None, None)}
     gen = cs.convs("A", thin(list(val.prompts), max_examples))
     kl_convs = thin(cs.convs("B"), max_examples)
-    if is_inkling(session):
+    if reasons(session):                         # Inkling 2・思考ありの <think> の形: 思考の後の答えで判定する
         outs = gen_answers(session, [(c, max_tokens) for c in gen], *combine(ivs["A"], vecs, lora), "all", lambda n: None,
                            reasoning=INK_REASONING if reasoning is None else reasoning)
         with_kl = False
@@ -865,7 +921,19 @@ class Scorer:
             if L >= e.n_layer - 1:
                 raise GneError("BAD_ARGS", f"最終層 {L} は行が間引かれるので測れません")
         self.r = {L: ds.unit(L).astype(np.float64) for L in self.layers}
-        seqs = contrast_sequences(e, cs)
+        from .think import active, is_reply_position
+        self.think = active(e, ds)                  # 入口の描き方(一括など)か、方向を作ったときの描き方(think.py)
+        with e.thinking(*self.think):
+            seqs = contrast_sequences(e, cs)
+            if is_reply_position(positions):        # 思考ありの返事の位置: 無介入の返事を使い回して読む(inkling_pipeline.contrast_items)
+                if not self.think[0]:
+                    raise GneError("BAD_ARGS", f"positions {positions} は思考ありのとき(thinking)だけです")
+                if subset != "all":
+                    raise GneError("BAD_ARGS", "思考ありの返事の位置では、質問の半分ずつ(subset)はまだ使えません")
+                from .inkling_pipeline import contrast_items
+                from .think import ThinkFormat
+                self._ci = contrast_items(session, cs, positions, max_examples=max_examples, fmt=ThinkFormat(e),
+                                          progress=getattr(session, "progress", None))
 
         def pick(n: int) -> list[int]:
             idx = _subset(n, subset)
@@ -876,12 +944,15 @@ class Scorer:
                 raise GneError("BAD_CONTRAST", "プロンプトがありません")
             return idx
         # 側ごとに質問が違う対照集合(prompts_a / prompts_b)では、A と B を別々に選ぶ。index・prompts は A 側
-        self.index_side = {side: pick(len(cs.prompts(side))) for side in "AB"}
+        ci = getattr(self, "_ci", None)
+        self.skipped = ci["skipped"] if ci is not None else {"A": 0, "B": 0}
+        self.index_side = ci["index"] if ci is not None else {side: pick(len(cs.prompts(side))) for side in "AB"}
         self.index = self.index_side["A"]
         self.prompts_side = {side: [cs.prompts(side)[i] for i in self.index_side[side]] for side in "AB"}
         self.prompts = self.prompts_side["A"]
-        self.items = {side: [(seqs[side][i][0], _score_rows(len(seqs[side][i][0]), seqs[side][i][1], positions))
-                             for i in self.index_side[side]] for side in "AB"}
+        self.items = ci["items"] if ci is not None else \
+            {side: [(seqs[side][i][0], _score_rows(len(seqs[side][i][0]), seqs[side][i][1], positions))
+                    for i in self.index_side[side]] for side in "AB"}
         self.max_len = max(len(ids) for side in "AB" for ids, _ in self.items[side])   # コンテキストをこの長さに合わせる
         from .reverse import side_interventions
         # レシピで A / B を作る対照集合: 側ごとのレシピをいつも当て、調べる介入(run の lora・vecs)はその上に重ねる

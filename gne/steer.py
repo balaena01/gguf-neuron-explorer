@@ -197,6 +197,9 @@ class Recipe:
     # none = 補正なし(v0.8.x までと同じ計算)。None = 記録の無いレシピ(v0.8.x までに保存したもの。補正つきで当てて知らせる)。
     # 保存するときは必ず書く(記録が無ければ、いま当てている補正つき = postnorm)
     proj_correction: str | None = None
+    # 思考のあるモデル(<think> の形のテンプレート)で、このレシピを作ったときの描き方 {"on": bool, "effort": 名前か None}。
+    # None = 記録なし(前の版のレシピ、思考の切り替えの無いモデル)。保存するときは、作った段の描き方(think.recording)を書く
+    thinking: dict | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> Recipe:
@@ -207,7 +210,8 @@ class Recipe:
                 str(d.get("direction_layer") or "own"),
                 None if d.get("default_key") in (None, "") else str(d["default_key"]),
                 str(d.get("loop_edits") or "shared"), d.get("loop_visits") or None,
-                None if d.get("proj_correction") in (None, "") else str(d["proj_correction"]))
+                None if d.get("proj_correction") in (None, "") else str(d["proj_correction"]),
+                dict(d["thinking"]) if isinstance(d.get("thinking"), dict) else None)
         r.validate()
         return r
 
@@ -221,6 +225,7 @@ class Recipe:
              **({"default_key": self.default_key} if self.default_key else {}),
              **self._loop_fields(save=True),
              "proj_correction": self.proj_correction or "postnorm",
+             **self._think_field(),
              "units": [_unit_yaml(u) for u in self.units]}
         write_yaml(path, d, code="BAD_RECIPE")           # 読み戻して同じ文字になるか確かめてから書く(U+0085 なども)
 
@@ -235,7 +240,14 @@ class Recipe:
                 **({"direction_layer": self.direction_layer} if self.direction_layer != "own" else {}),
                 **({"default_key": self.default_key} if self.default_key else {}),
                 **self._loop_fields(),
-                **({"proj_correction": self.proj_correction} if self.proj_correction else {})}
+                **({"proj_correction": self.proj_correction} if self.proj_correction else {}),
+                **({"thinking": dict(self.thinking)} if self.thinking else {})}
+
+    def _think_field(self) -> dict:
+        """保存する思考の記録: レシピの記録か、いま作っている段の描き方(engine.thinking の中、思考の切り替えのあるモデルだけ)。"""
+        from .think import recording
+        th = self.thinking or recording()
+        return {"thinking": {"on": bool(th.get("on")), "effort": th.get("effort")}} if th else {}
 
     def _loop_fields(self, save: bool = False) -> dict:
         """当て方の記録。shared(と記録なし)は書かない(今までのレシピと同じ文字・同じハッシュにする)。保存のときは、
@@ -250,7 +262,7 @@ class Recipe:
         kw = {"model_id": self.model_id, "dose_unit": self.dose_unit, "name": self.name, "when": self.when,
               "ablate": self.ablate, "sampling": self.sampling, "default_direction": self.default_direction,
               "direction_layer": self.direction_layer, "default_key": self.default_key, "loop_edits": self.loop_edits,
-              "loop_visits": self.loop_visits, "proj_correction": self.proj_correction}
+              "loop_visits": self.loop_visits, "proj_correction": self.proj_correction, "thinking": self.thinking}
         kw.update(over)
         return Recipe(list(units), **kw)
 

@@ -69,12 +69,14 @@ def _text_id(engine) -> int:
 
 
 def base_replies(session, items: dict[str, list[tuple[int, list[int]]]], *, sha: str, budget: int = REASON_TOKENS + ANSWER_TOKENS,
-                 progress=None, sides: dict | None = None) -> dict[str, dict[int, list[int]]]:
+                 progress=None, sides: dict | None = None, folder: str = "inkling", tag: str = "",
+                 label: str = "Inkling 2") -> dict[str, dict[int, list[int]]]:
     """その側のモデルの greedy の返事(思考から答えまで、budget トークンまで)。items = {side: [(質問の番号, ids)]}。sides は側ごとの
-    LoRA(側をレシピで作る対照集合 = 残りから追加の土台。無ければ書き換える前のモデル)。
-    <root>/inkling/<model_id>/replies/<対照集合の sha>-<budget>.json に覚えて使い回す(sha は側のレシピも含む)。"""
+    LoRA(側をレシピで作る対照集合 = 残りから追加の土台。無ければ書き換える前のモデル)か (control vector, LoRA)。
+    <root>/<folder>/<model_id>/replies/<対照集合の sha>-<budget><tag>.json に覚えて使い回す(sha は側のレシピも含む。Inkling 2 は
+    folder inkling、<think> の形のモデルは folder thinking と思考の量の tag)。"""
     e = session.engine
-    p = session.store.root / "inkling" / session.meta.model_id / "replies" / f"{sha}-{budget}.json"
+    p = session.store.root / folder / session.meta.model_id / "replies" / f"{sha}-{budget}{tag}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     cache: dict = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
     todo = [(sd, i, ids) for sd, xs in items.items() for i, ids in xs if f"{sd}:{i}" not in cache]
@@ -90,16 +92,24 @@ def base_replies(session, items: dict[str, list[tuple[int, list[int]]]], *, sha:
         for sd in "AB":
             xs = [x for x in todo if x[0] == sd]
             chunks += [xs[k:k + per] for k in range(0, len(xs), per)]
+        used_cv = False                             # control vector は側のレシピにあるときだけ触る(Inkling 2 は LoRA だけ)
         for chunk in chunks:
-            e.set_lora(ctx, (sides or {}).get(chunk[0][0]) or None)
+            side = (sides or {}).get(chunk[0][0])
+            vecs, lora = side if isinstance(side, tuple) else (None, side)
+            e.set_lora(ctx, lora or None)
+            if vecs or used_cv:
+                e.set_cvec(ctx, vecs or None)
+                used_cv = used_cv or bool(vecs)
             rs = e.generate_greedy(ctx, [ids for _, _, ids in chunk], max_tokens=budget, stop_on_eog=True)
             for (sd, i, _), r in zip(chunk, rs, strict=True):
                 cache[f"{sd}:{i}"] = [int(t) for t in r.token_ids]
             done += len(chunk)
             p.write_text(json.dumps(cache), encoding="utf-8")
             if progress:
-                progress(done, len(todo), "Inkling 2: 返事" if sides else "Inkling 2: 書き換える前の返事")
+                progress(done, len(todo), f"{label}: 返事" if sides else f"{label}: 書き換える前の返事")
         e.set_lora(ctx, None)
+        if used_cv:
+            e.set_cvec(ctx, None)
     return {sd: {i: cache[f"{sd}:{i}"] for i, _ in xs} for sd, xs in items.items()}
 
 
@@ -137,10 +147,23 @@ def _strip_eog(engine, toks: list[int]) -> list[int]:
     return r
 
 
+def _ink_split(engine, text_id: int):
+    """Inkling 2 の返事の分け方: 答えの始まりの区切り(1 トークン)の位置 k と、答えの最初のトークン k+1。"""
+    def split(r: list[int]) -> tuple[int, int] | None:
+        r = _strip_eog(engine, r)
+        if text_id not in r:
+            return None
+        k = r.index(text_id)
+        return k, k + 1
+    return split
+
+
 def rows_for(engine, kind: str, pattern: str | None, ids: list[int], start: int, reply: list[int] | None,
-             text_id: int) -> tuple[list[int], list[int]] | None:
+             split) -> tuple[list[int], list[int]] | None:
     """1 つの会話の (読む列, 読む位置)。返事が要る種類で答えの始まりが無ければ None(思考の途中で長さの上限に届いた)。
-    位置 p の値は「列の p+1 番目のトークンを決める」位置(質問の最後のトークン = 返事の最初のトークンを決める位置)。"""
+    位置 p の値は「列の p+1 番目のトークンを決める」位置(質問の最後のトークン = 返事の最初のトークンを決める位置)。
+    split は返事 → (思考を閉じる区切りの位置 k, 答えの最初のトークンの位置 a) か None。Inkling 2 は区切りのトークンの番号を
+    渡してもよい(a = k + 1)。<think> の形のモデルは think.ThinkFormat.split(</think> の後の空白を飛ばした位置が a)。"""
     P = len(ids)
     if kind == "last":
         return ids, [P - 1]
@@ -148,21 +171,24 @@ def rows_for(engine, kind: str, pattern: str | None, ids: list[int], start: int,
         return ids, list(range(1, P))
     if kind == "assistant":
         return ids, list(range(max(int(start), 1), P))
+    if isinstance(split, int):
+        split = _ink_split(engine, split)
     r = _strip_eog(engine, reply or [])
-    if text_id not in r:
+    sp = split(r)
+    if sp is None:
         return None
-    k = r.index(text_id)                                     # 返事の中の答えの始まりの区切り
-    if kind == "answer":
-        return ids + r[:k + 1], [P + k]
+    k, a = sp
+    if kind == "answer":                                     # 答えの最初のトークンを決める位置(a の 1 つ前)
+        return ids + r[:a], [P + a - 1]
     if kind == "reasoning":
         return ids + r[:k + 1], list(range(P - 1, P + k))
-    ans = r[k + 1:k + 1 + ANSWER_TOKENS]
-    full = ids + r[:k + 1] + ans
-    if kind == "response":                                   # 答えのトークンを決める位置(区切りの位置から、答えの最後の 1 つ前まで)
-        pos = list(range(P + k, P + k + len(ans)))
+    ans = r[a:a + ANSWER_TOKENS]
+    full = ids + r[:a] + ans
+    if kind == "response":                                   # 答えのトークンを決める位置(答えの最初の 1 つ前から、最後の 1 つ前まで)
+        pos = list(range(P + a - 1, P + a - 1 + len(ans)))
         return (full, pos) if pos else None
     from .keyed_build import select_positions             # after:<正規表現>: 答えの文字の中の一致の直後
-    pos = [int(x) for x in select_positions(engine, ans, f"after:{pattern}", n_prompt=P + k + 1)]
+    pos = [int(x) for x in select_positions(engine, ans, f"after:{pattern}", n_prompt=P + a)]
     pos = [x for x in pos if x < len(full)]
     return (full, pos) if pos else None
 
@@ -173,20 +199,28 @@ def _thin(xs: list, n: int | None) -> list:
     return [xs[int(i)] for i in sorted({int(x) for x in np.linspace(0, len(xs) - 1, int(n)).round()})]
 
 
-def contrast_items(session, cs, positions: str, *, max_examples: int | None = None, progress=None) -> dict:
+def contrast_items(session, cs, positions: str, *, max_examples: int | None = None, progress=None, fmt=None) -> dict:
     """対照集合の両側の、読む会話と位置。{"items": {side: [(ids, rows)]}, "index": {side: [質問の番号]}, "skipped": {side: n},
-    "prompts": {side: [質問]}}。max_examples で等間隔に間引く。"""
+    "prompts": {side: [質問]}}。max_examples で等間隔に間引く。fmt は返事の分け方(None = Inkling 2。<think> の形のモデルは
+    think.ThinkFormat。そのときは engine.thinking() の中で呼び、側の介入は control vector と LoRA の両方を当てる)。"""
     from .reverse import contrast_sequences
     e = session.engine
     kind, pat = parse_positions(positions)
     seqs = contrast_sequences(e, cs)
     idx = {sd: _thin(list(range(len(seqs[sd]))), max_examples) for sd in "AB"}
-    sides = side_loras(session, cs)
+    if fmt is None:
+        sides = side_loras(session, cs)
+        opts = {}
+    else:
+        from .reverse import side_interventions
+        sides = side_interventions(session, cs) if cs.has_recipes else {"A": None, "B": None}
+        eff = getattr(e, "template_vars", {}).get("reasoning_effort")
+        opts = {"folder": "thinking", "tag": f"-think-{eff if eff is not None else 'default'}", "label": "思考あり"}
     replies = None
     if kind in REPLY_KINDS:                       # 返事はその側のモデル(側のレシピ = 残りから追加の土台を当てたモデル)が書く
         replies = base_replies(session, {sd: [(i, seqs[sd][i][0]) for i in idx[sd]] for sd in "AB"}, sha=cs.sha, progress=progress,
-                               sides=sides if cs.has_recipes else None)
-    tid = _text_id(e)
+                               sides=sides if cs.has_recipes else None, **opts)
+    tid = _text_id(e) if fmt is None else fmt.split
     items: dict[str, list] = {"A": [], "B": []}
     used: dict[str, list[int]] = {"A": [], "B": []}
     skipped = {"A": 0, "B": 0}

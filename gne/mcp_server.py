@@ -487,7 +487,8 @@ def build_server(model: str | Path, *, root: str | Path | None = None, ui_url: s
                              unit_kinds: str | None = None, n_units: list[int] | None = None,
                              check_replies: int | None = None, holdout: bool | None = None,
                              loop_direction: str | None = None, strength: str | None = None,
-                             from_direction: str | None = None) -> dict:
+                             from_direction: str | None = None, thinking: bool | None = None,
+                             reasoning_effort: str | None = None, positions: str | None = None) -> dict:
         """対照集合(name・user_prompts か側ごとの質問 prompts_a / prompts_b・system_a / system_b か recipe_a / recipe_b、
         任意で pipeline の設定。表か JSON / YAML の
         パス)から、方向づくり → 基準層 → 候補づくり → 強さの配分 をジョブで 1 回で回す(job_status で結果)。質問は何百個でもよく、止めて測る段階は max_examples 個
@@ -512,9 +513,13 @@ def build_server(model: str | Path, *, root: str | Path | None = None, ui_url: s
         表の数(allocate.table[].holdout)と応答の確かめを測る。loop_direction は重みを 2 回使うモデルでループの中の部品に使う方向の段
         (first / second)。strength は s=1 の組が目標に届かないときの強さの決め方: "per_unit"(既定。部品ごとに、射影の値が残りやすい
         質問での効率に応じて上げる。強さは部品ごとに違う)/ "uniform"(全部を同じ倍率、v0.8.2 まで)。from_direction は作り済みの方向
-        ベクトルの名前(方向づくりを飛ばし、その向きで順位づけ・配分する。heads_geometry で保存した向きなど)。"""
+        ベクトルの名前(方向づくりを飛ばし、その向きで順位づけ・配分する。heads_geometry で保存した向きなど)。
+        thinking: <think> の形のモデルで思考あり / なしで描いて作る(省くとモデルの既定: テンプレートが既定で思考する形なら思考あり)。
+        reasoning_effort はテンプレートの思考の量。positions は方向を作る位置(思考ありでは last = 開いた <think>、answer = </think> の
+        後の答えの始まり、response・reasoning・after:<正規表現> も。返事の位置は書き換える前のモデルの返事を書かせて読む)。"""
         try:
             p = {"spec": spec, "target": target, "n_heads": n_heads, "max_examples": max_examples,
+                 "thinking": thinking, "reasoning_effort": reasoning_effort, "positions": positions,
                  "resume": None if resume else False, "rank": rank, "unit_kinds": unit_kinds, "n_units": n_units,
                  "check_replies": check_replies, "holdout": holdout, "loop_direction": loop_direction, "strength": strength,
                  "from_direction": from_direction}
@@ -1261,17 +1266,19 @@ def build_server(model: str | Path, *, root: str | Path | None = None, ui_url: s
 
     @srv.tool()
     async def behave(prompts: str | list, recipes: list[str] | str | None = None, match: str | None = None,
-                     judge: str | None = None, labels: str = "R,P,C", max_tokens: int = 400, thinking: bool = False,
-                     temperature: float = 0.0, seeds: list[int] | str | None = None, name: str = "behave") -> dict:
+                     judge: str | None = None, labels: str = "R,P,C", max_tokens: int = 400, thinking: bool | None = None,
+                     temperature: float = 0.0, seeds: list[int] | str | None = None, name: str = "behave",
+                     reasoning_effort: str | None = None) -> dict:
         """振る舞いを数えるジョブを投げる(gne behave と同じ、job_status で結果)。レシピ recipes(名前かパス、複数なら重ねる)を当てて
         質問集 prompts(パス・configs/contrast/ の名前・質問のリスト。対照集合なら A 側の質問)に答えさせ、正規表現 match の一致と、
         読み手(介入なしの同じモデル)の判定 judge(文面。{q} に質問、{a} に返事が入り、返事の最後に出てきた labels の文字を判定にする)を
-        数える。temperature > 0 なら seeds の種ごとに 1 回。返事は <root>/behave/<model_id>/<name>.json に残り(質問と当てたレシピの名前も)、
+        数える。thinking を省くとモデルの既定(チャットテンプレートが既定で思考する形なら思考あり。</think> の後の答えだけを数える)。
+        temperature > 0 なら seeds の種ごとに 1 回。返事は <root>/behave/<model_id>/<name>.json に残り(質問と当てたレシピの名前も)、
         結果は数だけ(runs[].counts)。CHiPS で残った場面を keyed で抑えるときは、この結果を direction_key_from_behave に渡す。"""
         try:
             p = {"prompts": prompts, "recipes": recipes, "match": match, "judge": judge, "labels": labels,
-                 "max_tokens": max_tokens, "thinking": thinking or None, "temperature": temperature or None, "seeds": seeds,
-                 "name": name}
+                 "max_tokens": max_tokens, "thinking": thinking, "temperature": temperature or None, "seeds": seeds,
+                 "name": name, "reasoning_effort": reasoning_effort}
             return jobs.start("behave", {k: v for k, v in p.items() if v is not None}).view()
         except Exception as e:  # noqa: BLE001
             return _err(e)

@@ -999,6 +999,8 @@ async function setView(v) {
           onOverlay: (field) => { setView("map"); applyOverlay(field); },
           isLoop: () => !!(state.arch && state.arch.loop),               // 同じ層を 2 回実行するモデル(ループの中の部品の方向の欄)
           inkling: () => (state.arch && state.arch.inkling) || null,     // Inkling 2(答えの前に思考を書く。位置の選択・部品の名前)
+          thinkInfo: () => (state.model && state.model.meta.thinking) || null,   // <think> の形のモデル: 「思考あり」の欄
+          effortChoices: () => (state.model && state.model.meta.reasoning_effort_choices) || null,
           writesBlocked: () => writesBlocked(state.arch),               // 書き込みの量での順位づけを実行しないモデル(既定は止めて選ぶ流れ)
           // 候補を 1 個ずつレシピに足す(v0.10.1): 同じ部品・同じ方向の行があるか、別の方向で入っているか
           recipeHas: (q) => {
@@ -1065,6 +1067,7 @@ async function setView(v) {
     if (!state.model) { xv.innerHTML = `<p class="muted view-empty">${t("合成の構造には eval がありません")}</p>`; return; }
     if (!evalView) {
       evalView = new EvalView(xv, { recipe: state.recipe, inkling: () => !!(state.arch && state.arch.inkling),   // Inkling 2: 思考の後の回答で測る
+                                    thinkInfo: () => (state.model && state.model.meta.thinking) || null,           // <think> の形: 「思考あり」の欄
                                     onRun: (p) => jobsBar.start("eval", p).catch((e) => { state.note = `${t("エラー")}: ${e.message}`; updateStatus(); return null; }), onRunJob: (kind, params) => jobsBar.start(kind, params),          // 組・方式のレシピを読み込む
                                     onLoadProj: (name, specs) => replaceRecipe(name, () => state.recipe.loadProj(name, specs)),
                                     onLoadRecipe: async (rd, { scale = 1 } = {}) => {
@@ -1289,7 +1292,8 @@ async function main() {
                            plain: () => !!(state.arch && state.arch.inkling) && !(chat && chat.target === "recipe"),
                            reasoningFirst: () => !!(state.arch && state.arch.inkling),  // 答えの前に思考を書く(応答の長さの既定を長く)
                            effortChoices: () => (state.model && state.model.meta.reasoning_effort_choices !== undefined
-                             ? state.model.meta.reasoning_effort_choices : null) });         // 思考の量(テンプレートが使うときだけ)
+                             ? state.model.meta.reasoning_effort_choices : null),            // 思考の量(テンプレートが使うときだけ)
+                           thinkInfo: () => (state.model && state.model.meta.thinking) || null });   // <think> の形のモデルの思考の切り替え
     state.chat = chat;                                                   // 自動テスト用
     recipePanel = new RecipePanel($("#recipe-list"), state.recipe, {
       onOpen: (u) => openNeuron(u),

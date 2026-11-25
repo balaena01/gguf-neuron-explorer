@@ -211,6 +211,8 @@ class Engine:
         self.n_gpu_layers = n_gpu_layers
         self.chat_template = self.meta_str("tokenizer.chat_template")
         self.template_vars: dict = {}             # チャットテンプレートに渡す変数(gne chat --reasoning-effort など。既定は渡さない)
+        self.think_default = False                # thinking() の中だけ True(enable_thinking を省いた描画を思考ありにする)
+        self.think_ctx = None                     # thinking() の中だけ (思考あり, effort)
         self.arch = self.meta_str("general.architecture") or ""
         self.hc_streams = int(self.meta_str(f"{self.arch}.hyper_connection.count") or 0)   # 残差の本数(0 = 1 本)
         self.cvec_supported = self.arch not in NO_CVEC
@@ -374,8 +376,11 @@ class Engine:
 
     # --- chat template / tokenize ---------------------------------------------------------------
 
-    def render_chat(self, messages: list[dict], *, enable_thinking: bool = False,
+    def render_chat(self, messages: list[dict], *, enable_thinking: bool | None = None,
                     add_generation_prompt: bool = True, template: str | None = None) -> str:
+        """enable_thinking を省くと、thinking() の中ならその値、外なら False(gne の既定: 思考なしで描く)。"""
+        if enable_thinking is None:
+            enable_thinking = bool(getattr(self, "think_default", False))
         tpl = template or self.chat_template
         if not tpl:
             raise ValueError("GGUF に tokenizer.chat_template がありません(configs/templates で上書きしてください)")
@@ -386,6 +391,29 @@ class Engine:
                                add_generation_prompt=add_generation_prompt,
                                bos_token=self.token_text(C.llama_vocab_bos(self.vocab)),
                                eos_token=self.token_text(C.llama_vocab_eos(self.vocab)), **self.template_vars)
+
+    @contextlib.contextmanager
+    def thinking(self, on: bool | None, effort=None):
+        """この中だけ、チャットテンプレートを思考ありで描く(enable_thinking を省いた render_chat・chat_ids・tokenize_prompt の
+        呼び出し全部。<think> を開いた形)。effort はテンプレートに渡す reasoning_effort(None は既定)。on が None なら何もしない。
+        方向づくり・部品の順位づけ・確かめ・配分・応答の確かめ・評価・会話を同じ描き方でそろえるために使う(think.py)。"""
+        if on is None:
+            yield
+            return
+        from .think import record, template_thinks
+        prev, prev_ctx = getattr(self, "think_default", False), getattr(self, "think_ctx", None)
+        self.think_default = bool(on)
+        self.think_ctx = (bool(on), effort if on else None)      # 入口で決めた描き方(Scorer などが方向の記録より優先する)
+        rec = {"on": bool(on), "effort": effort if on else None} if template_thinks(self.chat_template) else None
+        try:
+            with record(rec):                                     # この間に保存するレシピに描き方を書く(Recipe.save)
+                if on and effort is not None:
+                    with self.with_template_vars(reasoning_effort=effort):
+                        yield
+                else:
+                    yield
+        finally:
+            self.think_default, self.think_ctx = prev, prev_ctx
 
     @contextlib.contextmanager
     def with_template_vars(self, **kw):

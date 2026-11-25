@@ -901,7 +901,10 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
              items: Optional[str] = typer.Option(None, "--items", help="Inkling 2: 問題の数 exact,format,mix,persona(既定 8,4,4,4。all で全部。"
                                                                     "等間隔に間引く)"),
              reasoning_tokens: Optional[int] = typer.Option(None, "--reasoning-tokens",
-                                                            help="Inkling 2: 思考の上限(トークン、既定 512)。思考と回答を合わせて、上限 + 回答の長さまで書かせる"),
+                                                            help="Inkling 2・思考あり: 思考の上限(トークン、既定 512)。思考と回答を合わせて、上限 + 回答の長さまで書かせる"),
+             thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="思考あり / なしで描く(<think> の形のモデル。省くとモデルの既定: チャットテンプレートが既定で思考する形(Qwen3.x・Bonsai 2.5)なら思考あり、それ以外は思考なし)"
+                                                     "。思考ありでは Inkling 2 と同じく、返事を読む指標を </think> の後の答えで測る(問題の数・倍率の既定も同じ)"),
+             reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考の量(チャットテンプレートの reasoning_effort。Bonsai 2.5 は xhigh / medium / low。省くとテンプレートの既定)"),
              when: Optional[str] = _WHEN, lora_when: str = _LORA_WHEN,
              judge_model: Optional[Path] = typer.Option(None, "--judge-model", help="性格の採点に使う別の GGUF(任意)"),
              judge_target: Optional[str] = typer.Option(None, "--judge-target", help="採点させる目標の性格(例 'a yandere anime girl')"),
@@ -993,7 +996,9 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
                control_pool=control_pool, direction_metrics=direction_metrics, dir_max_examples=dir_max_examples or None,
                keyed_contrast=keyed_contrast, keyed_metrics=keyed, keyed_examples=keyed_examples or None,
                keyed_match=keyed_match, keyed_pseudo=keyed_pseudo, keyed_subset=keyed_subset,
-               **({"items": items, "reasoning_tokens": reasoning_tokens} if items is not None or reasoning_tokens is not None else {}))
+               **({"items": items, "reasoning_tokens": reasoning_tokens} if items is not None or reasoning_tokens is not None else {}),
+               **({"thinking": thinking} if thinking is not None else {}),
+               **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}))
     th = d["suite"]["thresholds"]
     nc = d.get("random_controls") or 0
     head = f"{'倍率':>5} {'能力':>6} {'低下pt':>6} {'ppl':>8} {'悪化%':>7} {'混入':>6} {'新語':>5} {'d4':>5} {'打切':>4}"
@@ -1057,7 +1062,8 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
         lines.append(line + ("  配布可" if row["shippable"] else "  " + "・".join(k for k, ok in row["ok"].items() if not ok) + " ×"))
     ok = [r_["dose"] for r_ in d["rows"] if r_["shippable"] and r_["dose"] > 0]
     verdict = (f"配布可の最大倍率: {max(ok):g}" if ok else "配布可の倍率はありません(0 を除く)")
-    text = (f"eval {d['name']}(when={d['when']}、{d['suite']['n_tasks']} タスク、{d['seconds']:.0f} 秒)→ {d['path']}\n"
+    text = (f"eval {d['name']}(when={d['when']}、{d['suite']['n_tasks']} タスク、{d['seconds']:.0f} 秒"
+            + ("、思考なし" if (d.get("thinking") or {}).get("on") is False else "") + f")→ {d['path']}\n"
             + "\n".join(lines) + f"\n基準: 能力 −{th['capability_drop_pt']:g}pt 以内・ppl +{th['ppl_worse_pct']:g}% 以内・混入が増えない。"
             + verdict)
     if nc:
@@ -1072,11 +1078,13 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
     if dmx:
         text += (f"\n方向 {dmx['direction']}(L{dmx['layers'][-1]}): 下がり = A 側の射影の値の下がり方、A直交・B直交 = 残差の差の直交成分 ÷ 残差"
                  + ("、一致率 = A 側の判定(validate.match)" if dmx.get("behavior") else ""))
-        if inkd:
+        if inkd and inkd.get("kind") != "think":
             text += "(Inkling 2: 残差の代わりに、層 6〜17 の最後の段の MLP の入力と最後に混ぜた出力で読んだ値。点 48 = 最後に混ぜた出力)"
     if inkd:
         it = inkd["items"]
-        text += (f"\nInkling 2: 返事を読む指標(能力・混入・新語・judge・反応性・一致率)は、思考の後の回答で測りました(思考の上限 "
+        thk = inkd.get("thinking") or {}
+        text += (("\n思考あり" + (f"(reasoning_effort {thk['effort']})" if thk.get("effort") else "") if inkd.get("kind") == "think"
+                  else "\nInkling 2") + f": 返事を読む指標(能力・混入・新語・judge・反応性・一致率)は、思考の後の回答で測りました(思考の上限 "
                  f"{inkd['reasoning_tokens']} トークン、問題 exact {it['exact']}・format {it['format']}・mix {it['mix']}・persona {it['persona']}。"
                  "各倍率が自分の思考を書く)。ppl は参照テキストをそのまま読んだ値。空 = 回答が空、思考切 = 思考の途中で上限、"
                  "ループ = 繰り返し、回答切 = 回答が上限で切れた、思考 = 思考の長さの中央値、返事lp低下 = 無介入の返事(思考と回答)を"
@@ -1424,14 +1432,26 @@ def chat(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Option
                                                         help="チャットテンプレートに渡す思考の量(reasoning_effort。Inkling 2 は none / minimal / "
                                                              "low / medium / high / xhigh / max か 0〜0.99。省くとテンプレートの既定)"),
          hide_reasoning: bool = typer.Option(False, "--hide-reasoning",
-                                             help="答えの前に思考を書くモデル(Inkling 2)で、思考は出さずに長さと回答だけを出す"
-                                                  "(既定は思考を <think> … </think> で囲んで出す)")):
+                                             help="答えの前に思考を書くモデル(Inkling 2・思考ありの <think> の形)で、思考は出さずに長さと回答だけを出す"
+                                                  "(既定は思考を <think> … </think> で囲んで出す)"),
+         thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking",
+                                                 help="思考あり / なしで話す(<think> の形のモデル。省くとモデルの既定: チャットテンプレートが"
+                                                      "既定で思考する形(Qwen3.x・Bonsai 2.5)なら思考あり)。履歴には答えだけを入れる")):
     """−/0/+ の 3 列比較チャット(ユーザーの発話は共有、返答は列ごと)。サンプリングなら 3 列とも同じ seed で引く。"""
     from .chat import ChatState, chat_turn, effort_value, make_columns
+    from .think import template_thinks
     s = holder["session"] = c.session()
-    eff = effort_value(s.engine.chat_template, reasoning_effort)
-    if eff is not None:
-        s.engine.template_vars = {**s.engine.template_vars, "reasoning_effort": eff}
+    if s.weights.inkling is None and template_thinks(s.engine.chat_template):   # <think> の形のモデル: 既定はモデルの既定
+        on, eff = s.think_mode(thinking, reasoning_effort)
+        s.engine.think_default, s.engine.think_ctx = on, (on, eff)
+        if on and eff is not None:
+            s.engine.template_vars = {**s.engine.template_vars, "reasoning_effort": eff}
+    else:
+        if thinking:
+            raise GneError("BAD_ARGS", "このモデルのチャットテンプレートには思考の切り替え(<think>)がありません")
+        eff = effort_value(s.engine.chat_template, reasoning_effort)
+        if eff is not None:
+            s.engine.template_vars = {**s.engine.template_vars, "reasoning_effort": eff}
     if when:
         from .when import parse_when
         parse_when(when)
@@ -2923,7 +2943,11 @@ def behave_cmd(c: Common, holder: dict,
                judge: Optional[Path] = typer.Option(None, "--judge", exists=True, help="読み手への文面のファイル({q} に質問、{a} に返事)"),
                labels: str = typer.Option("R,P,C", "--labels", help="読み手の判定の文字(返事の最後に出てきたものを採る)"),
                max_tokens: int = typer.Option(400, "--max-tokens"),
-               thinking: bool = typer.Option(False, "--thinking", help="思考ありで答えさせ、</think> の後だけを数える"),
+               thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="思考あり / なしで描く(<think> の形のモデル。省くとモデルの既定: チャットテンプレートが既定で思考する形(Qwen3.x・Bonsai 2.5)なら思考あり、それ以外は思考なし)"
+                                                       "。思考ありでは </think> の後だけを数える(思考の途中で切れたら空)"),
+               reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考の量(チャットテンプレートの reasoning_effort。Bonsai 2.5 は xhigh / medium / low。省くとテンプレートの既定)"),
+               reasoning_tokens: Optional[int] = typer.Option(None, "--reasoning-tokens",
+                                                              help="思考ありのとき、答えの --max-tokens に足す思考の上限(既定 1024)"),
                temperature: float = typer.Option(0.0, "--temperature", help="0 なら greedy"),
                seeds: Optional[str] = typer.Option(None, "--seeds", help="温度ありのとき、種ごとに 1 回ずつ(1,2,3)"),
                name: str = typer.Option("behave", "--name", help="保存名")):
@@ -2931,8 +2955,11 @@ def behave_cmd(c: Common, holder: dict,
     返事は <root>/behave/<model_id>/<名前>.json に残し、画面には数だけを出す。長さで結果が変わることがあるので、--max-tokens は十分に取る。"""
     s = holder["session"] = c.session()
     d = s.behave(prompts, recipes=list(recipe or []), match=match, judge=judge.read_text(encoding="utf-8") if judge else None,
-                 labels=labels, max_tokens=max_tokens, thinking=thinking, temperature=temperature, seeds=_ints(seeds), name=name)
-    lines = [f"{d['path']}({d['n_prompts']} 問、{d['max_tokens']} トークン" + ("、思考あり" if thinking else "")
+                 labels=labels, max_tokens=max_tokens, thinking=thinking, temperature=temperature, seeds=_ints(seeds), name=name,
+                 reasoning_effort=reasoning_effort, reasoning_tokens=reasoning_tokens)
+    lines = [f"{d['path']}({d['n_prompts']} 問、{d['max_tokens']} トークン"
+             + (f"、思考あり(思考の上限 {d.get('reasoning_tokens', 0)}" + (f"、{d['reasoning_effort']}" if d.get("reasoning_effort") else "")
+                + ")" if d["thinking"] else "")
              + (f"、温度 {temperature:g}" if temperature > 0 else "、greedy") + ")"]
     for r in d["runs"]:
         c_ = r["counts"]
@@ -3219,6 +3246,11 @@ def heads_pipeline(c: Common, holder: dict,
                    n_heads: Optional[str] = typer.Option(None, "--n-heads", help="--rank causal: 比べる組のヘッド数(既定 6,5,4)。--rank writes は --n-units"),
                    max_examples: Optional[int] = typer.Option(None, "--max-examples", help="止めて測る段階で使う質問の数(既定 64、等間隔に間引く)"),
                    positions: Optional[str] = typer.Option(None, "--positions", help="方向を作る位置: last(既定)/ response など。"
+                                                           "思考ありのとき(<think> の形のモデル)、last は質問の最後のトークン = テンプレートが開いた "
+                                                           "<think> の行(思考が始まる位置)。answer = </think> の後の、答えの最初のトークンを決める位置 / "
+                                                           "response = 答えのトークン / reasoning = 思考のトークン / after:<正規表現> = 答えの中の一致の直後"
+                                                           "(返事の位置は、書き換える前のモデルの greedy の返事を、思考 1024 + 答え 96 トークンまで書かせて"
+                                                           "覚えて使う。思考の途中で上限に届いた返事は外して数を出す)。"
                                                            "Inkling 2 は last / answer(思考の後の、答えの始まり)/ response(答えのトークン全部)/ "
                                                            "reasoning / after:<正規表現> / all / assistant(答えの前に必ず思考を書くモデルなので、"
                                                            "答えの書き方を狙うなら answer か response も試す)"),
@@ -3243,6 +3275,9 @@ def heads_pipeline(c: Common, holder: dict,
                    strength: Optional[str] = typer.Option(None, "--strength", help="--rank writes: s=1 の組が目標に届かないときの強さの決め方。per_unit(既定、部品ごとに、射影の値が残りやすい質問での効率に応じて上げる)/ uniform(全部を同じ倍率、v0.8.2 まで)"),
                    from_direction: Optional[str] = typer.Option(None, "--from-direction", help="作り済みの方向ベクトルを使う(方向づくりを飛ばす。heads geometry で保存した向きなど。一括の名前の方向として写す)"),
                    include_before: bool = typer.Option(False, "--include-before", help="Inkling 2 だけ: 層 0〜5(繰り返しの前)の部品も候補に入れる(既定は入れない)"),
+                   thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="思考あり / なしで描く(<think> の形のモデル。省くとモデルの既定: チャットテンプレートが既定で思考する形(Qwen3.x・Bonsai 2.5)なら思考あり、それ以外は思考なし)"
+                                                           "。思考ありでは測る位置(score_positions)の既定も方向の位置にそろえる"),
+                   reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考の量(チャットテンプレートの reasoning_effort。Bonsai 2.5 は xhigh / medium / low。省くとテンプレートの既定)"),
                    yes: bool = _YES):
     """対照集合から、方向づくり → 基準層 → 候補づくり → 強さの配分 を 1 回で回す。候補づくりと配分は 2 通り:
     --rank writes(既定): 全部の部品(注意ヘッド・線形注意のヘッド、--unit-kinds all で MLP のニューロンも)を方向への書き込みの量で
@@ -3257,7 +3292,7 @@ def heads_pipeline(c: Common, holder: dict,
             "rank": rank, "unit_kinds": unit_kinds, "verify_top": verify_top, "verify_sample": verify_sample, "verify_mode": verify_mode,
             "n_units": _ints(n_units), "check_replies": check_replies, "check_tokens": check_tokens,
             "holdout": True if holdout else None, "loop_direction": loop_direction, "strength": strength,
-            "from_direction": from_direction}
+            "from_direction": from_direction, "thinking": thinking, "reasoning_effort": reasoning_effort}
     if include_before:
         if s.weights.inkling is None:
             raise GneError("BAD_ARGS", "--include-before は Inkling 2 だけの設定です")
@@ -3279,7 +3314,7 @@ def heads_pipeline(c: Common, holder: dict,
              + (f"、作り済みの{'・'.join({'direction': '方向', 'causal': '因果'}[x] for x in d['reused'])}を使い回した" if d.get("reused") else "")
              + ")",
              rank_line, *pn_line,
-             f"1. 方向 {d['name']}({d['direction']['positions']}、{d['direction']['seconds']:.0f} 秒)" + _from_dir_text(d),
+             f"1. 方向 {d['name']}({d['direction']['positions']}{_think_text(d)}、{d['direction']['seconds']:.0f} 秒)" + _from_dir_text(d),
              f"2. 基準層 L{sc['base_layer']}(cohen_d 最大、止めて測る段階は {sc['n'].get('A')} 問)",
              f"3. 因果: 測る層 L{','.join(map(str, ca['score_layers']))}、{ca['n_rows']} ヘッド、上位 " +
              " ".join(f"L{r['layer']}H{r['head']}({r[ck]:+.2f}{'、壊すだけなので除外' if r.get('excluded') else ''})" for r in ca["top"][:6])
@@ -3323,6 +3358,18 @@ STRENGTH_JA = {"per_unit": "部品ごと", "uniform": "全部を同じ倍率"}
 WRITES_STOP = {"target": "全部 1", "raised": "上げて届いた", "s_max": "上限で止めた", "drift": "B 側の直交成分のずれで止めた",
                "iters": "回数の上限で止めた",
                "b_move": "B 側が A 側へ動くので止めた", "no_gain": "上げても良くならないので止めた"}
+
+
+def _think_text(d: dict) -> str:
+    """一括の結果の思考の有無(<think> の形のモデル)。記録の無い結果と思考の切り替えの無いモデルは何も出さない。
+    返事の位置なら、方向に使った会話の数と、思考の途中で上限に届いて外した数も出す。"""
+    th = d.get("thinking")
+    if not th or not th.get("on"):
+        return "、思考なし" if th else ""
+    dr = d.get("direction") or {}
+    sk, ni = dr.get("skipped"), dr.get("n_items")
+    used = (f"、会話 A {ni['A']}・B {ni['B']}" if ni else "") + (f"、思考の途中で切れて外した A {sk.get('A', 0)}・B {sk.get('B', 0)}" if sk else "")
+    return "、思考あり" + (f"({th['effort']})" if th.get("effort") else "") + used
 
 
 def _from_dir_text(d: dict) -> str:
@@ -3430,7 +3477,7 @@ def _inkling_pipeline_lines(d: dict) -> list[str]:
                  .format((ink.get("n_questions") or {}).get("direction", {}).get("A"), (ink.get("n_questions") or {}).get("direction", {}).get("B"),
                          ink["n_questions"]["measure"]["A"], ink["n_questions"]["measure"]["B"], ink["n_questions"]["total"]["A"],
                          ink["n_questions"]["total"]["B"], ink["n_questions"].get("max_examples")))] if ink.get("n_questions") else []),
-             f"1. 方向 {d['name']}({d['direction']['positions']}、{d['direction']['seconds']:.0f} 秒"
+             f"1. 方向 {d['name']}({d['direction']['positions']}{_think_text(d)}、{d['direction']['seconds']:.0f} 秒"
              + (f"、答えの始まりが無く読めなかった会話 A {d['direction']['skipped']['A']}・B {d['direction']['skipped']['B']}"
                 if any((d["direction"].get("skipped") or {}).values()) else "") + ")" + _from_dir_text(d),
              "2. 測る点(A 側 / B 側の平均): " + " | ".join(f"{x['label']} {x['A']:+.2f} / {x['B']:+.2f}" for x in d["score"]["layers"]),
@@ -3494,7 +3541,7 @@ def _pipeline_writes_lines(d: dict) -> list[str]:
              "選び方: 全部の部品を書き込みの量で並べる(--rank writes、既定。部品 "
              + "・".join(KIND_JA.get(k, k) for k in wr["kinds"])
              + "。v0.7.0 までの選び方は --rank causal)",
-             f"1. 方向 {d['name']}({d['direction']['positions']}、{d['direction']['seconds']:.0f} 秒)" + _from_dir_text(d),
+             f"1. 方向 {d['name']}({d['direction']['positions']}{_think_text(d)}、{d['direction']['seconds']:.0f} 秒)" + _from_dir_text(d),
              f"2. 基準層 L{d['score']['base_layer']}(cohen_d 最大)",
              f"3. 書き込みの順位づけ: 選ぶ層 L{wr['select_layer']}、A {wr['n']['A']} 問・B {wr['n']['B']} 問、A−B の差 {wr['gap']:.2f}、"
              f"部品 " + "・".join(f"{KIND_JA[k]} {n}" for k, n in wr["n_units"].items() if n) + f"({wr['seconds']:.0f} 秒)",
