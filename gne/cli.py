@@ -383,7 +383,8 @@ def info(c: Common, holder: dict,
         ("post_ffw_norm / ffn_down.scale",
          f"{'あり' if m['has_post_ffn_norm'] else 'なし'} / {'あり' if m['ffn_down_scale'] else 'なし'}"),
         ("chat template", "あり" if m["has_chat_template"] else "なし"),
-        ("bake", (f"可({b['mode']})" if b["supported"] else "不可") + f": {b['reason']}(表: {b['checked_llama_cpp']})"),
+        # 足す押し方(add)を ffn_down.bias に焼く gne bake の可否。CHiPS の射影の焼き込み(headproj export --bake)とは別
+        ("bake(add を bias に)", (f"可({b['mode']})" if b["supported"] else "不可") + f": {b['reason']}(表: {b['checked_llama_cpp']})"),
         ("統計", f"resid {'あり' if d['stats']['resid'] else 'なし'}、act の層 {d['stats']['act_layers'] or 'なし'}"),
     ]
     rw = d.get("residual_writers")
@@ -2886,6 +2887,28 @@ def heads_writers(c: Common, holder: dict,
     return d, "\n".join(lines), 0
 
 
+@gne_command(heads_app, "remaining", "heads remaining")
+def heads_remaining(c: Common, holder: dict,
+                    name: str = typer.Option(..., "--name", help="一括の結果の名前(heads pipeline)か、配分の結果の名前(heads allocate)"),
+                    row: str = typer.Option("s1", "--row", help="表の行: s1(s=1 の組)か、部品の数の上限(例 24)"),
+                    contrast: Optional[Path] = typer.Option(None, "--contrast", help="質問の文を読む対照集合(既定は一括が使ったもの)"),
+                    show_all: bool = typer.Option(False, "--all", help="下がった質問も出す(既定は残った質問だけ)"),
+                    top: int = typer.Option(50, "--top", help="出す行の数(--json は全部)")):
+    """配分の表の 1 行で、その組を当てても射影の値が目標を超えたまま残った A 側の質問を、値の大きい順に出す(モデルは読み込まない)。"""
+    s = holder["session"] = c.session()
+    d = s.heads_remaining(name, row, contrast=contrast)
+    rows = [r for r in d["rows"] if show_all or r["remains"]]
+    lines = [f"{name} の行 {d['row']}: 残った質問 {d['remain']} / {d['n']}(L{d['score_layer']} の射影の値が目標 {d['threshold']:.2f} を超えたまま)",
+             f"{'#':>5} {'前':>8} {'後':>8}  質問"]
+    for r in rows[:top]:
+        base = "—" if r["base"] is None else f"{r['base']:.2f}"
+        text = "(質問の文を読めません)" if r["text"] is None else " ".join(r["text"].split())
+        lines.append(f"{r['n']:>5} {base:>8} {r['value']:>8.2f}  {text[:100]}{'' if r['remains'] else '  (下がった)'}")
+    if len(rows) > top:
+        lines.append(f"… あと {len(rows) - top} 行(--top で増やせます)")
+    return d, "\n".join(lines), 0
+
+
 @gne_command(heads_app, "allocate", "heads allocate")
 def heads_allocate(c: Common, holder: dict,
                    name: str = typer.Option(..., "--name", help="方向の名前"),
@@ -3245,8 +3268,8 @@ def heads_pipeline(c: Common, holder: dict,
                    target: Optional[str] = typer.Option(None, "--target", help="効きにくい例の射影の値の目標: 数、B(B 側の平均まで消す)、mid(既定、A と B の真ん中)"),
                    n_heads: Optional[str] = typer.Option(None, "--n-heads", help="--rank causal: 比べる組のヘッド数(既定 6,5,4)。--rank writes は --n-units"),
                    max_examples: Optional[int] = typer.Option(None, "--max-examples", help="止めて測る段階で使う質問の数(既定 64、等間隔に間引く)"),
-                   positions: Optional[str] = typer.Option(None, "--positions", help="方向を作る位置: last(既定)/ response など。"
-                                                           "思考ありのとき(<think> の形のモデル)、last は質問の最後のトークン = テンプレートが開いた "
+                   positions: Optional[str] = typer.Option(None, "--positions", help="方向を作る位置: last(思考なしの既定)/ response など。"
+                                                           "思考ありの既定は answer。思考ありのとき(<think> の形のモデル)、last は質問の最後のトークン = テンプレートが開いた "
                                                            "<think> の行(思考が始まる位置)。answer = </think> の後の、答えの最初のトークンを決める位置 / "
                                                            "response = 答えのトークン / reasoning = 思考のトークン / after:<正規表現> = 答えの中の一致の直後"
                                                            "(返事の位置は、書き換える前のモデルの greedy の返事を、思考 1024 + 答え 96 トークンまで書かせて"
@@ -3367,9 +3390,10 @@ def _think_text(d: dict) -> str:
     if not th or not th.get("on"):
         return "、思考なし" if th else ""
     dr = d.get("direction") or {}
+    dflt = "(思考ありの既定の位置)" if d.get("positions_default") == "thinking" else ""
     sk, ni = dr.get("skipped"), dr.get("n_items")
     used = (f"、会話 A {ni['A']}・B {ni['B']}" if ni else "") + (f"、思考の途中で切れて外した A {sk.get('A', 0)}・B {sk.get('B', 0)}" if sk else "")
-    return "、思考あり" + (f"({th['effort']})" if th.get("effort") else "") + used
+    return dflt + "、思考あり" + (f"({th['effort']})" if th.get("effort") else "") + used
 
 
 def _from_dir_text(d: dict) -> str:

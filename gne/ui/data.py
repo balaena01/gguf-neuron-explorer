@@ -608,6 +608,7 @@ class UIData:
             out.append({"name": name, "layers": sorted(ds.raw), "base_layer": base_layer_of(ds),
                         "positions": ds.meta.get("positions"), "base_positions": ds.meta.get("base_positions"),
                         "method": ds.meta.get("method"), "source": src, "contrast_ok": bool(src) and Path(str(src)).exists(),
+                        "thinking": bool(ds.meta.get("thinking")),       # 思考ありで作った方向か(前の版の方向は思考なし)
                         "n": {"A": ds.meta.get("n_rows_A"), "B": ds.meta.get("n_rows_B")}})
         return out
 
@@ -910,6 +911,26 @@ class UIData:
                 x["verified"] = {k: v.get(k) for k in ("gap_drop", "causal", "b_side_delta", "drift_orth_b", "effect", "excluded")}
             out.append(x)
         return {"name": name, "rows": out, "n_rows_total": d.get("n_rows_total") or len(d.get("rows") or [])}
+
+    def pipeline_remaining(self, name: str, row: str) -> dict:
+        """一括の配分の表の 1 行(row = "s1" か部品の数の上限)で、A 側の質問ごとの射影の値と、目標を超えて残ったか
+        (causal.remaining_rows)。質問の文は、一括が使った対照集合のファイルが読めれば添える。"""
+        from ..causal import remaining_rows
+        from ..reverse import ContrastSet
+        p = self._pipeline_path(name)
+        if not p.exists():
+            raise GneError("NOT_FOUND", f"一括の結果 {name} がありません")
+        x = self._pipeline(name, p)
+        prompts = None
+        c = Path(str(x.get("contrast") or ""))
+        try:
+            if c.is_file():
+                cs = ContrastSet.load(c)
+                if (x.get("allocate") or {}).get("contrast_sha") in (None, cs.sha):   # 流したあとに書き換えたファイルの文は添えない
+                    prompts = cs.prompts("A")
+        except Exception:  # noqa: BLE001  文を添えられないだけ(番号と値は返す)
+            prompts = None
+        return {**remaining_rows(x.get("allocate") or {}, row, prompts), "name": name, "has_text": prompts is not None}
 
     # --- 強さの候補(heads_candidates のジョブ、Session.heads_candidates): direction ビューの「強さの候補」 -------------
     def _candidates_name(self, name: str) -> str:

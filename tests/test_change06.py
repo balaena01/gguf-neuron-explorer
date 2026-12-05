@@ -692,7 +692,8 @@ def test_pipeline_runs_end_to_end(session, tmp_path):
     """対照集合の表から、方向 → 基準層 → 因果 → 配分 が 1 回で回り、結果とレシピが残る。止めて測る段階は間引いた質問で。"""
     d = yaml.safe_load(EVIL.read_text(encoding="utf-8"))
     spec = {"name": "pipe_t", "system_a": d["system_a"], "system_b": d["system_b"], "user_prompts": d["user_prompts"] * 2,
-            "pipeline": {"rank": "causal", "n_heads": [2], "max_examples": 8, "top_layers": 1, "hard": 4}}
+            # 思考なし(質問の最後の位置。方向は全部の質問から作る。思考ありの返事の位置では、方向も間引いた質問から作る)
+            "pipeline": {"rank": "causal", "n_heads": [2], "max_examples": 8, "top_layers": 1, "hard": 4, "thinking": False}}
     out = session.heads_pipeline(spec)
     assert out["n_prompts"] == 24 and Path(out["contrast"]).exists() and Path(out["path"]).exists()
     assert out["direction"]["n_rows"]["A"] == 24                       # 方向は全部の質問から

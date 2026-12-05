@@ -124,17 +124,17 @@ def _direction_think(fn):
     import functools
 
     @functools.wraps(fn)
-    def run(self, name, *a, **kw):
+    def run(self, direction, /, *a, **kw):      # 位置だけの引数にする: 入口は結果の名前を name= で受け取るので、同じ名前だとぶつかる
         e = self.engine
         if getattr(e, "think_ctx", None) is not None or self.weights.inkling is not None:
-            return fn(self, name, *a, **kw)
+            return fn(self, direction, *a, **kw)
         try:
-            ds = self.direction_set(name)
+            ds = self.direction_set(direction)
         except GneError:
-            return fn(self, name, *a, **kw)
+            return fn(self, direction, *a, **kw)
         from .think import direction_think
         with e.thinking(*direction_think(ds)):
-            return fn(self, name, *a, **kw)
+            return fn(self, direction, *a, **kw)
     return run
 
 
@@ -175,7 +175,28 @@ class Session:
     def engine(self) -> Engine:
         if self._engine is None:
             self._engine = self._make_engine(self.path)
+            pend = getattr(self, "_think_pending", None)
+            if pend is not None:                    # 読み込む前に入った thinking_scope: ここで同じ描き方にする
+                pend[0].enter_context(self._engine.thinking(pend[1], pend[2]))
         return self._engine
+
+    @contextlib.contextmanager
+    def thinking_scope(self, on: bool | None, effort=None):
+        """Engine.thinking と同じ(この中だけ、思考あり / なしで描く)。モデルをまだ読み込んでいなければ、ここでは読み込まず、
+        中で初めて engine を使ったときに同じ描き方にする(設定や質問集の誤りを、読み込む前に返せる)。"""
+        if on is None:
+            yield
+            return
+        if self._engine is not None:
+            with self._engine.thinking(on, effort):
+                yield
+            return
+        with contextlib.ExitStack() as stack:
+            self._think_pending = (stack, on, effort)
+            try:
+                yield
+            finally:
+                self._think_pending = None
 
     def _make_engine(self, path) -> Engine:
         e = Engine(path, **self._engine_kw)
@@ -1102,6 +1123,8 @@ class Session:
         from .headproj import merge_tensors
         recipe = self._as_recipe(recipe)
         self._no_nw(recipe, bake=bake)                   # nw は焼き込めない(LoRA には入る)
+        if bake:
+            self._no_rotated_bake("gain・鍵つきの書き込み・スケールパッチの焼き込み")
         if name is not None and bake:
             raise GneError("BAD_ARGS", "名前の欄の指定(name)は LoRA の書き出しだけです(焼き込みは元のモデルのメタデータをそのまま写す)")
         if name is not None and not str(name).strip():
@@ -1920,16 +1943,21 @@ class Session:
         return q
 
     def chat(self, columns, prompts: list[str], *, system: str | None = None, max_tokens: int = 256,
-             on_text=None, on_column=None, when: str | None = None, sampling=None, lora_when: str = "all") -> dict:
+             on_text=None, on_column=None, when: str | None = None, sampling=None, lora_when: str = "all",
+             thinking: bool | None = None, reasoning_effort=None) -> dict:
+        """thinking None = モデルの既定(<think> の形のテンプレートが既定で思考するなら思考あり。gne chat と同じ)。"""
         from .chat import ChatState, chat_turn
+        on, eff = (self.think_mode(thinking, reasoning_effort) if self.weights.inkling is None and self._template_switch()
+                   else (False, None))
         state = ChatState(columns, system)
         turns = []
-        for u in prompts:
-            turns.append({"user": u, "replies": chat_turn(self, state, u, max_tokens=max_tokens, on_text=on_text,
-                                                          on_column=on_column, when_override=when, sampling=sampling,
-                                                          lora_when=lora_when)})
+        with self.thinking_scope(on if self._template_switch() and self.weights.inkling is None else None, eff):
+            for u in prompts:
+                turns.append({"user": u, "replies": chat_turn(self, state, u, max_tokens=max_tokens, on_text=on_text,
+                                                              on_column=on_column, when_override=when, sampling=sampling,
+                                                              lora_when=lora_when)})
         return {"columns": [{"label": c.label, "recipe": c.recipe.to_dict() if c.recipe else None} for c in columns],
-                "system": system, "turns": turns}
+                "system": system, "turns": turns, **({"thinking": {"on": on, "effort": eff}} if on else {})}
 
     # --- direction(§6.17)-----------------------------------------------------------------------
 
@@ -2057,6 +2085,15 @@ class Session:
         require_length(ds, from_layer)
         return ds.raw[from_layer], {"direction": ds.name, "from_layer": from_layer}
 
+    def _no_rotated_bake(self, what: str) -> None:
+        """重みを回した向きで持つモデル(prism.hadamard、Ternary-Bonsai 2.5)では、CHiPS の射影の焼き込み(gne headproj export --bake)
+        だけが回した向きに直して書く。ほかの焼き込みは、回す前の向きの編集をそのまま回した重みに足すので、違う重みになる(読み込めて、
+        応答も出るので、気づけない)。書く前に止める。"""
+        if self.weights.hadamard is not None:
+            raise GneError("ARCH_UNSUPPORTED", f"このモデル(prism.hadamard: 重みを回した向きで持つ)では、{what}はまだできません"
+                           "(回した向きに直さずに書くと、違う重みになります)",
+                           "LoRA(--bake なし)で使うか、射影のユニットのレシピにして gne headproj export --bake で焼き込んでください")
+
     def ablate(self, direction: str, out: str | Path, *, from_layer: int | None = None, per_layer: bool = False,
                layers: list[int] | None = None, scale: float = 1.0, embed: bool = True, bake: bool = False,
                requant: str = "q8_0", via_f16: bool = False, imatrix: str | None = None,
@@ -2064,6 +2101,8 @@ class Session:
         """方向の射影消去を LoRA アダプタ GGUF(既定)か、重みを書き換えた GGUF(bake)に書き出す(§6.17)。
         verify なら、LoRA は V13(r 成分が残る分だけか)、bake は V13 と V14(LoRA と greedy が一致するか)を書き出したファイルで見る。"""
         from .ablate import bake_ablation_gguf, bake_via_f16, export_ablation_lora
+        if bake:
+            self._no_rotated_bake("方向の射影消去(ablate)の焼き込み")
         if not 0 < scale <= 1.5:
             raise GneError("BAD_ARGS", "--scale は 0 より大きく 1.5 以下にしてください(1 で完全に消す)")
         r, meta = self.ablation_vector(direction, from_layer=from_layer, per_layer=per_layer)
@@ -2172,6 +2211,15 @@ class Session:
         if (judge_model is None) != (judge_target is None):
             raise GneError("BAD_ARGS", "--judge-model と --judge-target は両方指定してください")
         th_on, th_eff = self.think_mode(thinking, reasoning_effort)
+        think_note = None
+        if th_on and thinking is None:                   # 既定で思考ありになるモデル: 思考ありではまだ測れないものを頼まれたら、思考なしで測る
+            from .evalx import ink_unsupported
+            why = ink_unsupported(recipe, when=when, lora_when=lora_when, random_controls=random_controls, head_controls=head_controls)
+            if why:
+                think_note = ("思考なしで測りました: 思考ありの評価では、まだ使えないものがあります(" + "、".join(why)
+                              + ")。思考ありで測るには、それを外して --thinking を付けてください")
+                self.warn(think_note)
+                th_on, th_eff = False, None
         ink = getattr(getattr(self, "weights", None), "inkling", None) is not None or th_on
         if doses is None:
             doses = INK_DOSES if ink else (0, 0.25, 0.5, 0.75, 1.0)
@@ -2198,7 +2246,7 @@ class Session:
             keyed_contrast = self._contrast_file(keyed_contrast)
         judge = Judge(judge_model, judge_target) if judge_model else None
         try:
-            with self.engine.thinking(th_on if self.weights.inkling is None else None, th_eff):
+            with self.thinking_scope(th_on if self.weights.inkling is None else None, th_eff):
                 d = evaluate(self, recipe, doses=doses, suite=suite, when=when, judge=judge, lora_when=lora_when,
                              random_controls=random_controls, reactivity=reactivity, head_controls=head_controls,
                              control_pool=control_pool, direction_metrics=direction_metrics,
@@ -2225,7 +2273,7 @@ class Session:
             d["proj_forecast"] = fc
         d["proj_correction"] = self.proj_correction_label(recipe)
         old = self.proj_record_note(recipe)                           # 記録の無い古いレシピ・頭打ちの知らせを結果の notes にも残す(画面の評価に出る)
-        extra_notes = [x for x in (old, self.proj_forecast_text(recipe, old=bool(old))) if x]
+        extra_notes = [x for x in (think_note, old, self.proj_forecast_text(recipe, old=bool(old))) if x]
         if extra_notes:
             d["notes"] = [*(d.get("notes") or []), *extra_notes]
         path.write_text(json.dumps(d, ensure_ascii=False, indent=1))
@@ -2489,7 +2537,7 @@ class Session:
             on, eff = self.think_mode(thinking, reasoning_effort)
         from .inkling_pipeline import REASON_TOKENS
         rt = (REASON_TOKENS if reasoning_tokens is None else int(reasoning_tokens)) if on else 0
-        with self.engine.thinking(on if self.weights.inkling is None else None, eff):
+        with self.thinking_scope(on if self.weights.inkling is None else None, eff):
             d = behave(self, qs, lora=self.lora_for(rec), vectors=vecs or None, match=match, judge=judge, labels=labels,
                        max_tokens=max_tokens, thinking=on, temperature=temperature, seeds=seeds, progress=self.progress,
                        reasoning_tokens=rt)
@@ -2706,7 +2754,8 @@ class Session:
                          "top_layers": 4, "max_examples": 64, "s_max": 30.0, "direction_layer": "own", "resume": True,
                          "include_score_layers": False, "same_reply": False, "score_layers": None, "select_layer": None,
                          "candidate_layers": None, "always_layers": None, "from_direction": None,
-                         "thinking": None, "reasoning_effort": None}   # thinking None = モデルの既定(think.py、Session.think_mode)
+                         "thinking": None, "reasoning_effort": None,   # thinking None = モデルの既定(think.py、Session.think_mode)
+                         "positions_default": None}   # 記録だけ: 思考ありの既定の位置(answer)を使ったら "thinking"(指定は受けない)
     # rank: writes(v0.8.0 からの既定: 全部の部品を書き込みの量で順位づけ → 上位を s=1 で確かめる → s=1 から組を作る)/
     # causal(v0.7.0 までの既定: 層 → ヘッドを止めて測る因果スクリーニング → 効率で配り直す)。unit_kinds の既定は heads(ニューロンは
     # 指定で足す)。rank 以外は writes のときだけ使う設定(causal の結果の settings には rank だけを載せる)
@@ -2741,6 +2790,28 @@ class Session:
         """重みを 2 回使うモデルで両方の回に当てるとき、ループの中の部品をどちらの回の段の方向で測り・射影するか(unitwrites.unit_layers)。"""
         v = pipe.get("loop_direction")
         return str(v) if v not in (None, "") else "first"
+
+    def heads_remaining(self, name: str, row: str = "s1", *, contrast: str | Path | None = None) -> dict:
+        """配分の表の 1 行(row = "s1" か部品の数の上限)で、A 側の質問ごとの射影の値と、目標を超えて残ったか。name は一括の結果
+        (<name>.pipeline.json)か、heads allocate の結果(<name>.alloc.json)。質問の文は、一括が使った対照集合(か contrast)が
+        読めて、流したときと同じ中身なら添える。モデルは読み込まない。"""
+        from .causal import remaining_rows
+        from .reverse import ContrastSet
+        hd = self.store.heads_dir(self.meta.model_id)
+        pj, aj = hd / f"{name}.pipeline.json", hd / f"{name}.alloc.json"
+        if pj.exists():
+            x = json.loads(pj.read_text(encoding="utf-8"))
+            alloc, cpath = x.get("allocate") or {}, contrast or x.get("contrast")
+        elif aj.exists():
+            alloc, cpath = json.loads(aj.read_text(encoding="utf-8")), contrast
+        else:
+            raise GneError("NOT_FOUND", f"一括の結果か配分の結果 {name} がありません({hd})")
+        prompts = None
+        if cpath and Path(str(cpath)).is_file():
+            cs = ContrastSet.load(cpath)
+            if alloc.get("contrast_sha") in (None, cs.sha):
+                prompts = cs.prompts("A")
+        return {**remaining_rows(alloc, row, prompts), "name": name, "has_text": prompts is not None}
 
     def _rank_fallback(self, pipe: dict, rank_given: bool) -> str | None:
         """rank を指定していない(既定の writes)のに、書き込みの順位づけに未対応のモデル(残差が複数本の流れ = hyper-connections)なら、
@@ -2827,8 +2898,11 @@ class Session:
             raise GneError("BAD_ARGS", f"rank は causal(層 → ヘッドを止めて測る、今までの既定)か writes(全部の部品を書き込みの量で"
                                        f"順位づけ)です({pipe['rank']!r})")
         rank_given = "rank" in given
+        if given.get("positions_default") is not None:
+            raise GneError("BAD_ARGS", "positions_default は結果の記録です(指定には positions を使います)")
         if self.weights.inkling is not None:       # Inkling 2: 段ごとの MLP の入力で流す(inkling_pipeline.py)
             from .inkling_pipeline import pipeline as _ink_pipeline
+            pipe.pop("positions_default", None)
             if pipe.pop("thinking", None) is not None:
                 raise GneError("BAD_ARGS", "Inkling 2 はいつも思考します(thinking は使いません。思考の量は reasoning_effort)")
             if pipe.pop("reasoning_effort", None) is not None:
@@ -2836,19 +2910,56 @@ class Session:
             if ink_before:
                 given["include_before"] = True
             return _ink_pipeline(self, spec, pipe, given, t0)
+        src_rec = self._from_direction_record(pipe.get("from_direction"))
+        if src_rec is not None and pipe.get("thinking") is None:
+            pipe["thinking"] = src_rec["thinking"]      # 作り済みの方向を使う: 指定が無ければ、その方向を作ったときの描き方で測る
+            if pipe.get("reasoning_effort") is None and src_rec["thinking"]:
+                pipe["reasoning_effort"] = src_rec["effort"]
         on, eff = self.think_mode(pipe.get("thinking"), pipe.get("reasoning_effort"))
         pipe["thinking"], pipe["reasoning_effort"] = on, eff
-        from .think import is_reply_position
+        from .think import default_positions, is_reply_position
+        given_pos = given.get("positions")
+        if given_pos in (None, "") and src_rec is not None and src_rec["positions"]:
+            given_pos = src_rec["positions"]            # 位置も、指定が無ければ、その方向を作った位置
+        pos, pos_default = default_positions(on, given_pos)   # 思考ありの既定は answer(指定があればそれ)
+        if pos is not None:
+            pipe["positions"] = pos
+        pipe["positions_default"] = "thinking" if pos_default else None
         if on and "score_positions" not in given and (is_reply_position(pipe["positions"]) or pipe["positions"] in ("last", "assistant")):
             pipe["score_positions"] = pipe["positions"]   # 思考あり: 測る位置も方向の位置にそろえる(1 回の実行で同じ描き方・同じ位置)
         if not on and is_reply_position(pipe["positions"]) and pipe["positions"] != "response":
             raise GneError("BAD_ARGS", f"positions {pipe['positions']} は思考ありのとき(thinking)だけです")
-        with self.engine.thinking(on, eff):
+        self._pipeline_precheck(pipe)               # 設定の書き方の誤りは、モデルを読み込む前に返す(下の thinking が読み込む)
+        with self.thinking_scope(on, eff):
             return self._heads_pipeline_body(spec, pipe, given, over, t0, rank_given)
+
+    def _from_direction_record(self, src) -> dict | None:
+        """from_direction の方向を作ったときの記録(測る位置、思考ありか、effort)。方向が無い・指定が無いなら None(無いことは、あとの段が
+        知らせる)。前の版の方向は、思考なし・記録のある位置。"""
+        if not src:
+            return None
+        try:
+            z = np.load(self.direction_path(str(src)))
+        except (GneError, OSError, ValueError):
+            return None
+        return {"positions": str(z["positions"]) if "positions" in z.files else None,
+                "thinking": bool(z["thinking"]) if "thinking" in z.files else False,
+                "effort": (str(z["reasoning_effort"]) or None) if "reasoning_effort" in z.files else None}
+
+    def _pipeline_precheck(self, pipe: dict) -> None:
+        """一括の設定のうち、モデルを読み込まずに確かめられる書き方(部品の種類・確かめ方・強さの決め方・目標)。"""
+        if pipe["rank"] == "writes":
+            from .unitwrites import STRENGTHS, parse_kinds
+            parse_kinds(pipe["unit_kinds"])
+            if pipe["verify_mode"] not in ("proj", "ablate"):
+                raise GneError("BAD_ARGS", "verify_mode は proj(s=1 で射影)か ablate(出力を 0)です")
+            if (pipe.get("strength") or "per_unit") not in STRENGTHS:
+                raise GneError("BAD_ARGS", f"strength は {' / '.join(STRENGTHS)} です({pipe.get('strength')!r})")
+        self._pipeline_target(pipe["target"], {"A": 0.0, "B": 0.0})
 
     def _template_switch(self) -> bool:
         from .think import template_thinks
-        return template_thinks(self.engine.chat_template)
+        return template_thinks(self.engine.chat_template if self._engine is not None else self.meta.chat_template)
 
     def think_mode(self, thinking=None, effort=None) -> tuple[bool, object]:
         """思考ありで描くか (思考あり, effort)。thinking None = モデルの既定: チャットテンプレートが既定で思考する形(Qwen3 の形、
@@ -2858,7 +2969,9 @@ class Session:
         from .think import template_thinks, thinks_by_default
         if self.weights.inkling is not None:
             return False, None
-        tpl = self.engine.chat_template
+        # モデルを読み込む前でも決められるように、まだ読み込んでいなければ GGUF のヘッダーのテンプレートで決める(同じ文字列。
+        # 設定の誤りは、読み込む前に返す)
+        tpl = self.engine.chat_template if self._engine is not None else self.meta.chat_template
         if thinking is None:
             thinking = thinks_by_default(tpl)
         if not thinking:
@@ -2918,6 +3031,7 @@ class Session:
                      **({"n_prompts_b": len(cs.prompts("B"))} if cs.separate_prompts else {}), "sides": cs.describe(),
                      "settings": dict(pipe), "rank": pipe["rank"], **({"rank_note": rank_note} if rank_note else {}),
                      "thinking": {"on": bool(pipe.get("thinking")), "effort": pipe.get("reasoning_effort")},
+                     **({"positions_default": "thinking"} if pipe.get("positions_default") else {}),
                      **({"arch_defaults": arch_default} if arch_default else {})}
         if writes:                                  # rank causal だけで使う設定を引数で渡したとき(使わないことを知らせる。ひな形の pipeline の値は除く)
             unused = sorted(k for k in self.CAUSAL_ONLY if over.get(k) not in (None, False, "none"))
@@ -2928,7 +3042,8 @@ class Session:
         ts = time.perf_counter()                                   # 1. 方向(全部の質問)
         d = None
         if pipe.get("from_direction"):             # 作り済みの方向ベクトルを使う(heads geometry で保存した向きなど。方向づくりを飛ばす)
-            d = self._pipeline_from_direction(str(pipe["from_direction"]), name, path, cs, pipe["positions"])
+            d = self._pipeline_from_direction(str(pipe["from_direction"]), name, path, cs, pipe["positions"],
+                                              think=(bool(pipe.get("thinking")), pipe.get("reasoning_effort")))
         elif pipe["resume"] and pipe["positions"] != "response":
             try:
                 m = self.direction_set(name).meta
@@ -3079,6 +3194,8 @@ class Session:
         out["writes"] = {k: summ[k] for k in ("select_layer", "kinds", "n", "skipped_long", "gap", "base", "n_units",
                                                "totals", "totals_share", "check", "zero_layers", "zero_note")}
         out["writes"]["layer_scores"] = summ["layer_scores"][:12]          # 層ごとの直接の書き込みの上位(層全体の部品の選び方の目安)
+        if summ.get("hc"):                                         # 残差が複数本の流れ: 流れごとの倍率の読み方の確かめ
+            out["writes"]["hc"] = summ["hc"]
         out["writes"]["seconds"] = time.perf_counter() - ts
         ts = time.perf_counter()                                   # 4. 上位を 1 個ずつ s=1 で確かめる(因果スクリーニングと同じ物差し)
         from .direction import base_layer_of
@@ -4176,7 +4293,9 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
                            "焼き込む先のモデルを読み直して eval で確かめてください")
         if bake and into is None and self.weights.gguf.is_split:     # 分割のままでは、同じ型で書き戻す(大きさを変えない)
             from .headproj import bake_proj_split
-            rq = requant
+            # 「元の量子化の型に戻す」(via_f16): 分割のままでは llama-quantize を通さず、元と同じ型でその場に書き戻す(keep)。
+            # 前は via_f16 を見ずに既定の Q8_0 で書いていたので、16 ビットのテンソルが 8 ビットになった
+            rq = "keep" if via_f16 else requant
             kb = self._keyed_bundle(recipe) if recipe.keyed_units else None
             d = bake_proj_split(self.weights, recipe, out, self.direction_set, requant=rq, warn=self.warn,
                                 extra=kb["tensors"] if kb else None, extra_meta={"keyed": kb["meta"]} if kb else None,
@@ -4510,7 +4629,8 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
         baselines = {f"L{L}": texts.get((L, None), "") for L in sorted(by_layer)}
         return {"design": design_name, "runs": runs, "examples": examples, "baselines": baselines}
 
-    def _pipeline_from_direction(self, src: str, name: str, contrast_path: Path, cs, positions: str) -> dict:
+    def _pipeline_from_direction(self, src: str, name: str, contrast_path: Path, cs, positions: str,
+                                 think: tuple | None = None) -> dict:
         """一括(heads pipeline)で、作り済みの方向ベクトル src を使う。src を一括の名前 name の方向として写し、対照集合の sha と
         出どころを一括の対照集合に付け替える(以降の段は今までどおり name の方向を使う)。src の対照集合と質問・system が違えば知らせる。"""
         if src == name:
@@ -4542,8 +4662,7 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
                     "作った方向は、射影の値・目標の意味が変わります")
             self.warn(note)
         arrs = {k: z[k] for k in z.files}
-        from .think import current
-        on, eff = current(self.engine)              # 一括の描き方を方向に記録する(以降の段はそれで測る)
+        on, eff = think if think is not None else (False, None)   # 一括の描き方を方向に記録する(以降の段はそれで測る)
         src_on = bool(arrs["thinking"]) if "thinking" in arrs else False
         if src_on != on:
             msg = (f"方向 {src} は思考{'あり' if src_on else 'なし'}で作った方向ですが、この一括は思考{'あり' if on else 'なし'}で測ります")
@@ -4685,11 +4804,9 @@ def _merge_logit(old, new):
 
 def writes_block_reason(weights, arch: str) -> str | None:
     """このモデルで書き込みの量での順位づけ(rank writes)を実行しない理由(「…ので」の前に置く文)。実行できれば None。
-    残差が複数本の流れ(hyper-connections)と、注意の出力のあとに正規化がある層(v0.9.0、補正した点数が入るまで)。
+    注意の出力のあとに正規化がある層(v0.9.0、補正した点数が入るまで)。残差が複数本の流れ(hyper-connections)は、流れごとの
+    書き込みの倍率を読んで実行する(unitwrites.hc_write_coefs)。
     UI の CHiPS の欄(app.js の writesBlocked)も同じ条件。"""
-    hc = int(weights.field(f"{arch}.hyper_connection.count", 0) or 0)
-    if hc:
-        return f"このモデルは残差が {hc} 本の流れ(hyper-connections)で、書き込みの量での順位づけに対応していない"
     pn = [li.index for li in weights.arch.layers[:weights.n_main] if li.mixer == "attention" and li.post_norm_mixer not in ("", "?")]
     if pn:
         return f"注意の層 {len(pn)} 個で出力のあとに正規化があり、書き込みの量の点数(正規化の前)が残差での寄与を表さない"

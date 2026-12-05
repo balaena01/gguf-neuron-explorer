@@ -24,6 +24,10 @@ CPU = 8
 MEMORY = 32768                          # MiB。重みは VRAM に載せるので、ファイルの大きさまでは要らない
 TIMEOUT = 6 * 3600                      # 秒。止め忘れの上限。Modal の上限は 24 時間
 CUDA = "12.8.1"                         # ホストの CUDA より新しくしない
+# 新しい arch(Qwen4-35B-A3B など)用: llama-cpp-python 0.3.36 の中の llama.cpp を、このコミットの ggml-org/llama.cpp で置き換える。
+# 空なら 0.3.36 に同梱のまま。バインディングは third_party/sensenova-loop/official の patch で llama.cpp 1.0 に合わせる
+LLAMA_CPP_REF = os.environ.get("GNE_MODAL_LLAMA_CPP", "")
+LLAMA_CPP_PATCH = "third_party/sensenova-loop/official/llama-cpp-python-0.3.36-llama-cpp-1.0.patch"
 UI_PORT = 8791                          # コンテナの中の gne serve。127.0.0.1 だけで待ち受ける
 UI_TIMEOUT = 2 * 3600                   # 秒
 UI_IDLE = 15 * 60                       # 秒。SSH の接続がこれだけ無ければ止める(止め忘れの課金を防ぐ)
@@ -80,6 +84,28 @@ def ssh_connections(proc_net_tcp: str, port: int = 22) -> int:
     return n
 
 
+def newer_llama_cpp(ref: str) -> list[str]:
+    """イメージを作るときのコマンド: ref の llama.cpp を CUDA つきでビルドし、llama_cpp/lib の中身と入れ替え、バインディングを直す。
+
+    GPU の世代を決め打ちしない(A100 = 80、L40S = 89、H100 = 90)。ビルドする機械と動かす機械の CPU が同じとは限らないので native は切る。"""
+    pkg = "$(python -c \"import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('llama_cpp').origin).parent)\")"
+    return [
+        "git init -q /opt/llama.cpp && cd /opt/llama.cpp && git remote add origin https://github.com/ggml-org/llama.cpp"
+        f" && git fetch -q --depth 1 origin {ref} && git checkout -q FETCH_HEAD",
+        "cmake -S /opt/llama.cpp -B /opt/llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON"
+        " '-DCMAKE_CUDA_ARCHITECTURES=80;86;89;90' -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"
+        " -DBUILD_SHARED_LIBS=ON -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CONNECT=OFF"
+        " -DLLAMA_LLGUIDANCE=OFF -DLLAMA_BUILD_BORINGSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF"
+        " -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++"
+        # 実行ファイル(llama-server)のリンク: イメージを作る機械には libcuda.so.1(GPU のドライバ)が無いので、共有ライブラリの中の
+        # 未解決のドライバ関数を許す。動かすときは GPU の機械のドライバから読まれる(llama.cpp 公式の CUDA の Dockerfile と同じ)
+        " -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined"
+        " && cmake --build /opt/llama.cpp/build -j 8 --target llama ggml mtmd llama-server",   # llama-server: 回答集め(--script)用
+        f"P={pkg} && patch -d $P/.. -p1 < /opt/gne-binding.patch && rm -f $P/lib/*.so* && cp -a /opt/llama.cpp/build/bin/*.so* $P/lib/"
+        " && rm -rf /opt/llama.cpp/build/CMakeFiles /opt/llama.cpp/.git && ls $P/lib",        # ここでは読み込まない(イメージを作る機械には GPU のドライバがない)
+    ]
+
+
 def gpu_info() -> str:
     """使っている GPU の名前と VRAM。GPU が無ければ空。"""
     try:
@@ -114,6 +140,11 @@ image = (
     .uv_pip_install("fastapi==0.162.0", "uvicorn==0.54.0", "umap-learn==0.5.12")
     .env({"PYTHONPATH": "/gne", "GNE_ROOT": f"{DATA}/gne"})
 )
+if LLAMA_CPP_REF:
+    image = image.apt_install("patch")
+    if modal.is_local():                # patch は手元から載せる。コンテナの中では、もうイメージに入っている
+        image = image.add_local_file(Path(__file__).resolve().parents[2] / LLAMA_CPP_PATCH, "/opt/gne-binding.patch", copy=True)
+    image = image.run_commands(*newer_llama_cpp(LLAMA_CPP_REF), gpu=None)
 _VOLUMES = {MODELS: models.read_only(), DATA: data}
 if modal.is_local():                    # コンテナの中ではこのファイルは別の場所にあり、ソースはもう載っている
     _repo = Path(__file__).resolve().parents[2]

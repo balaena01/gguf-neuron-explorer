@@ -515,8 +515,9 @@ def build_server(model: str | Path, *, root: str | Path | None = None, ui_url: s
         質問での効率に応じて上げる。強さは部品ごとに違う)/ "uniform"(全部を同じ倍率、v0.8.2 まで)。from_direction は作り済みの方向
         ベクトルの名前(方向づくりを飛ばし、その向きで順位づけ・配分する。heads_geometry で保存した向きなど)。
         thinking: <think> の形のモデルで思考あり / なしで描いて作る(省くとモデルの既定: テンプレートが既定で思考する形なら思考あり)。
-        reasoning_effort はテンプレートの思考の量。positions は方向を作る位置(思考ありでは last = 開いた <think>、answer = </think> の
-        後の答えの始まり、response・reasoning・after:<正規表現> も。返事の位置は書き換える前のモデルの返事を書かせて読む)。"""
+        reasoning_effort はテンプレートの思考の量。positions は方向を作る位置(思考なしの既定は last、思考ありの既定は answer = </think> の
+        後の答えの始まり。思考ありでは last = 開いた <think>、response・reasoning・after:<正規表現> も。返事の位置は書き換える前の
+        モデルの返事を書かせて読む)。"""
         try:
             p = {"spec": spec, "target": target, "n_heads": n_heads, "max_examples": max_examples,
                  "thinking": thinking, "reasoning_effort": reasoning_effort, "positions": positions,

@@ -30,10 +30,26 @@ def template_thinks(template: str | None) -> bool:
 
 
 def thinks_by_default(template: str | None) -> bool:
-    """The template thinks unless told not to (enable_thinking undefined → <think> opened), as Qwen3.8 and Bonsai 2.5 do."""
+    """The template thinks unless told not to (enable_thinking undefined → <think> opened), as Qwen3.8, Bonsai 2.5 and Qwen4 do."""
     t = template or ""
-    return template_thinks(t) and bool(re.search(r"enable_thinking\s+is\s+undefined\s+or\s+enable_thinking\s+is\s+true", t)
-                                       or re.search(r"enable_thinking\s+is\s+defined\s+and\s+enable_thinking\s+is\s+false", t))
+    if not template_thinks(t):
+        return False
+    if (re.search(r"enable_thinking\s+is\s+undefined\s+or\s+enable_thinking\s+is\s+true", t)
+            or re.search(r"enable_thinking\s+is\s+defined\s+and\s+enable_thinking\s+is\s+false", t)):
+        return True
+    return _opens_think_unasked(t)
+
+
+def _opens_think_unasked(template: str) -> bool:
+    """Render one user turn without passing enable_thinking and see whether the generation prompt ends with an opened
+    `<think>`. Covers templates that decide it another way (Qwen4: enable_thinking none → reasoning effort high)."""
+    from .engine import template_env
+    try:
+        text = template_env().from_string(template).render(messages=[{"role": "user", "content": "Hi"}],
+                                                           add_generation_prompt=True, bos_token="", eos_token="")
+    except Exception:                    # a template that cannot be drawn this way keeps gne's default (no thinking)
+        return False
+    return text.rstrip().endswith(THINK_OPEN_TEXT)
 
 
 class ThinkFormat:
@@ -216,3 +232,14 @@ def record(value: dict | None):
         yield
     finally:
         _REC.value = prev
+
+
+THINK_DEFAULT_POSITION = "answer"      # the default position of a run made with thinking (the user's decision, 2026-11-25)
+
+
+def default_positions(thinking_on: bool, given_positions) -> tuple[str | None, bool]:
+    """(positions to use, whether it is the thinking default). An explicit choice always wins; a run with thinking uses
+    `answer` (the answer start), a run without keeps the old default (None = leave it to the caller's default, `last`)."""
+    if given_positions not in (None, ""):
+        return str(given_positions), False
+    return (THINK_DEFAULT_POSITION, True) if thinking_on else (None, False)

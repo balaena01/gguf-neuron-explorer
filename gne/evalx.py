@@ -481,8 +481,8 @@ class Reactivity:
         return cls(d.get("name") or p.stem, p, pairs, match)
 
 
-def _ink_refuse(recipe: Recipe, *, when, lora_when, random_controls, head_controls) -> None:
-    """Inkling 2 の評価でまだ使えないもの(理由を添えて止める)。"""
+def ink_unsupported(recipe: Recipe, *, when, lora_when, random_controls, head_controls) -> list[str]:
+    """返事を読む指標を答えで測る評価(Inkling 2・思考あり)で、まだ使えないもの(無ければ空)。"""
     why = []
     if int(random_controls or 0) > 0 or int(head_controls or 0) > 0:
         why.append("ランダムな対照(--random-controls・--head-controls。Inkling の部品から同じ数のランダムな部品を作る方法がまだ無い)")
@@ -493,6 +493,12 @@ def _ink_refuse(recipe: Recipe, *, when, lora_when, random_controls, head_contro
         why.append("LoRA を当てる位置(--lora-when。思考と回答のどちらに当てるかが決まっていない)")
     if recipe.keyed_units:
         why.append("keyed のユニット")
+    return why
+
+
+def _ink_refuse(recipe: Recipe, *, when, lora_when, random_controls, head_controls) -> None:
+    """Inkling 2 の評価でまだ使えないもの(理由を添えて止める)。"""
+    why = ink_unsupported(recipe, when=when, lora_when=lora_when, random_controls=random_controls, head_controls=head_controls)
     if why:
         raise GneError("ARCH_UNSUPPORTED", "Inkling 2 と思考ありの評価では、まだ使えないものがあります: " + "、".join(why),
                        "外して流してください(docs/inkling2.md の「評価」。思考のあるモデルは --no-thinking でも流せます)")
@@ -965,9 +971,9 @@ def evaluate(session, recipe: Recipe, *, doses=(0, 0.25, 0.5, 0.75, 1.0), suite:
     ink_block = None
     if ink:
         from .think import current
-        th = current(session.engine)
+        tk = current(session.engine)            # th(基準)を上書きしない
         ink_block = {"answer_level": True, "reasoning_tokens": rsn, "items": {k: len(getattr(st, k)) for k in ("exact", "format", "mix", "persona")},
-                     **({"kind": "think", "thinking": {"on": True, "effort": th[1]}} if thinking_on(session) else {}),
+                     **({"kind": "think", "thinking": {"on": True, "effort": tk[1]}} if thinking_on(session) else {}),
                      "measures_answer": ["exact", "format", "mix", "persona", "judge", "reactivity", "rate"],
                      "measures_text": ["ppl"],
                      "reply_logprob": "無介入の返事(思考と回答)を teacher-forced で読ませたときの平均対数確率(回答の部分は answer_logprob)",

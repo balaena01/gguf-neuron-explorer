@@ -220,7 +220,7 @@ export class ChipsLeft {
         p.seeds = v("#kb-seeds").split(",").map((x) => +x.trim());
       }
     }
-    if (this.$("#kb-think").checked) p.thinking = true;
+    p.thinking = !!this.$("#kb-think").checked;        // 省かずに送る(省くとモデルの既定 = 思考ありになる。鍵は思考なしの返事から作る)
     this.status("#kb-status", t("ジョブを投げています…"));
     let j;
     try { j = await this.onRun("behave", p); } catch (e) { this.status("#kb-status", `${t("エラー")}: ${e.message}`, true); return; }

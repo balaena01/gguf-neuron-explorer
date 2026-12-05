@@ -261,6 +261,9 @@ class Capture:
             # ggml は ne0 が最内側: [ne0, ne1(, ...)] → numpy (nrows, ne0)
             arr = buf.reshape(nrows, nelem // nrows)
             if self.hc_streams and name.startswith("l_out-"):
+                raw = "hc_streams-" + name[6:]               # 流れを並べたまま(行 = トークン × 流れ)。欲しいと言ったときだけ残す
+                if self._wanted(raw) and raw not in self._step:
+                    self._step[raw] = arr
                 arr = arr.reshape(nrows // self.hc_streams, self.hc_streams, -1).mean(axis=1)
             self._store(name, arr)
             return True

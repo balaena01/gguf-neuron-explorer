@@ -93,6 +93,12 @@ def _fake_session(tmp_path):
     s.proj_forecast_text = lambda r, old: None
     s.proj_record_note = lambda r: None
     s.proj_correction_label = lambda r=None: "postnorm"
+    # v0.11.0: 思考の切り替え(この偽のセッションのモデルのテンプレートには思考の欄が無い)
+    import contextlib
+    s.weights = SimpleNamespace(inkling=None)
+    s.think_mode = lambda thinking=None, effort=None: (False, None)
+    s.thinking_scope = lambda on, effort=None: contextlib.nullcontext()
+    s._template_switch = lambda: False
     return s
 
 

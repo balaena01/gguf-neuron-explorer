@@ -1,4 +1,4 @@
-# qwen4exp(Qwen3.8-Flash-Next)で gne を使う
+# qwen4exp(Qwen3.8-Flash-Next・Qwen4-35B-A3B)で gne を使う
 
 Qwen4 の試作アーキテクチャ。177B パラメータで、一番小さい GGUF(UD-IQ1_S)でも 66 GB ある。
 
@@ -25,7 +25,7 @@ Qwen4 の試作アーキテクチャ。177B パラメータで、一番小さい
 
 | 道具 | 状態 | 理由 |
 |---|---|---|
-| CHiPS の射影(`proj`)、`gain`、`heads pipeline` | 使える | LoRA で動く。`heads pipeline` の既定の `--rank writes`(書き込みの量で並べる選び方)は残差が複数本の流れに未対応なので、`--rank` を付けなければ自動で `--rank causal` で流す(出力の `rank_note`)。V24・V25(射影が正しく、直交成分が変わらないかの検証)で確かめた(小さいモデル)。分割ファイルのままでも 1 ファイル版と同じ出力で、射影は 4 本のストリームのどれでも r̂ の向きだけを動かす |
+| CHiPS の射影(`proj`)、`gain`、`heads pipeline` | 使える | LoRA で動く。`heads pipeline` の既定の `--rank writes`(書き込みの量で並べる選び方)も動く。層の書き込みは流れごとに違う倍率(0〜2、入力で決まる)で足されるので、gne は流れを並べた残差から倍率を読み、流れの平均への増分(倍率の平均 × 出力)で点数を出す。読み方の確かめは結果の `writes.hc`(`fit_rel_max_*` = 足された量のうち出力の定数倍で説明できない分の最大で 0 に近いはず、`cos_min_*` = 倍率が 0.01 より大きい流れでの向きの一致の最小で 1 に近いはず)と `writes.check.layer_rel_max`(注意・MLP・n-gram の埋め込みから組み立てた層の更新と、捕まえた残差の差のずれ)。部品の候補はヘッドだけ(MLP は全層 MoE で、LoRA で射影できない)。V24・V25(射影が正しく、直交成分が変わらないかの検証)で確かめた(小さいモデル)。分割ファイルのままでも 1 ファイル版と同じ出力で、射影は 4 本のストリームのどれでも r̂ の向きだけを動かす |
 | 専門家・ニューロンの `gain` | 使える | LoRA で動く |
 | 方向の読み取り(`direction`、`reverse`、`heads causal`) | 使える | 残差の平均を読む |
 | `ablate` の LoRA | 使えない | MoE の `ffn_down_exps` を LoRA で射影できないので断る。attention の書き込みから方向を消すだけなら、`gne headproj ablate --direction <方向> --per-layer --layers 1-47` で LoRA にできる(L0 は止めると中立の入力まで崩れるので外す) |
@@ -61,3 +61,39 @@ MoE は 1 トークンで 512 個のうち 10 個の専門家しか動かない�
 - 全ニューロンが 500 万点を超えるモデルで自動的にこの描き方になる。小さいモデルでも `?coarse=1` で試せる。
 
 全層の色(overlay)は 1 層 327,680 値を読むので、全層では 63 MB になる。
+
+## Qwen4-35B-A3B
+
+同じ arch `qwen4exp` の、実物で動かせる大きさのモデル([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF))。gne は構造をヘッダーから読むので、Flash-Next と同じ道具がそのまま動く。
+
+| 部分 | Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| 層 | 48(線形注意 36、attention 12) | 40(線形注意 30、attention 10)+ 次の語を先読みする層(MTP)1 つ |
+| 残差の幅 | 2560 × 4 本 | 2048 × 4 本 |
+| MoE | 専門家 512 × 640、10 個と共有 1 個 | 専門家 256 × 512、8 個と共有 1 個 |
+| n-gram の埋め込み | 本体のファイルの中 | 2 つ目の分割ファイルがまるごとその表(差し替えられる) |
+| チャットテンプレート | `enable_thinking` | `enable_thinking`(省くと思考あり)と `reasoning_effort`(xhigh / high / low / off。省くと high) |
+
+### llama.cpp
+
+llama-cpp-python 0.3.36 の中の llama.cpp は、このモデルのトークナイザ(`tokenizer.ggml.pre = qwen4`)を知らないので読み込めない。確かめたのは ggml-org/llama.cpp の `59b7165`(2026-12-03)。[docs/inkling2.md](inkling2.md) の「専用の仮想環境」と同じやり方で、その llama.cpp の `build/bin` を `LLAMA_CPP_LIB_PATH` と `LD_LIBRARY_PATH` に渡す(バインディングの直しは `third_party/sensenova-loop/official/llama-cpp-python-0.3.36-llama-cpp-1.0.patch`)。名前を足す patch は要らない。Modal では `GNE_MODAL_LLAMA_CPP=59b716523f1ba73be12a9f0f51eb4c072b7fa523` を付ける([docs/modal.md](modal.md))。
+
+### 実物で確かめたこと(Modal、RTX PRO 6000、2026-12-04)
+
+| 確かめたこと | 結果 |
+|---|---|
+| 読み込み(UD-Q4_K_XL 33.8 GiB、UD-Q8_K_XL 58.0 GiB) | 41 層とも GPU に載る。MTP の層のテンソルは、llama.cpp が読み込みで飛ばす(`gne info` は層の数の食い違いを知らせる) |
+| `gne verify --layer 20`(UD-Q4_K_XL) | 当てはまる検査は全部合格。V26: FFN の書き込みと `ffn_out` の向きの一致 1.00000、流れごとの倍率 0.000〜1.988 |
+| ふつうの応答、ヘッド 1 本を止めた LoRA での応答 | 出る |
+| 思考の既定 | テンプレートを描いて判定する(`enable_thinking` を渡さないと `<think>` が開く)。思考ありが既定になる |
+| CHiPS の流れ(`--rank writes`、UD-Q8_K_XL、思考あり) | 最後まで通る。部品(ヘッドの出力 × 書き込み行列 × 倍率)・MLP の出力・n-gram の埋め込みから組み立てた層の更新と、捕まえた残差の差のずれは、中央値 0.01%、最大 0.04% |
+| 射影のレシピの焼き込み(分割のまま) | 書き換えた 9 個の行列(BF16)を BF16 のまま、その場に書き戻し、912 個のテンソルの型・大きさ・形が元と一致。書き換えていない出力の行列はバイトまで元のまま |
+
+止めて選ぶ流れ(`--rank causal`)と、焼き込んだファイルの応答は、実物では確かめていない(小さい乱数のモデルでは通る)。
+
+注意の書き込みの倍率は、実物では 0 に張り付く流れがある。その流れでは足された量が 0 で、向きに意味がないので、読み方の確かめ(`writes.hc`)は、説明できない分の大きさ(`fit_rel_max_*`)で見る。この数は v0.11.0 で入れたもので、実物ではまだ測っていない(上の「層の更新のずれ」は実物の値)。
+
+### 焼き込みの型
+
+UD-Q8_K_XL は、出力の行列の一部を 16 ビット(BF16)で持つ。`gne headproj export --bake` の既定(`--requant q8_0`)は、書き換えたテンソルを Q8_0 で書くので、その行列は 8 ビットになり、ファイルが少し小さくなる。元の型のまま書くには `--requant keep`(画面では「書き換えたテンソルの型」を「元と同じ」、か「元の量子化の型に戻す」)。分割のままでは、どちらも llama-quantize を通さず、その場に書き戻す。
+

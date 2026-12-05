@@ -440,7 +440,8 @@ def test_ablate_in_openai_and_ui_stream(session, tmp_path):
     app = create_app(session, warm=False, openai=True)
     with TestClient(app, base_url="http://127.0.0.1") as cl:
         body = {"messages": [{"role": "system", "content": "You are a pirate. Always talk like a pirate."},
-                             {"role": "user", "content": "Who are you?"}], "max_tokens": 16}
+                             {"role": "user", "content": "Who are you?"}], "max_tokens": 16,
+                "chat_template_kwargs": {"enable_thinking": False}}       # 思考なしを明示: 16 トークンの答えどうしを比べる
         base = cl.post("/v1/chat/completions", json=body).json()
         abl = cl.post("/v1/chat/completions", json={**body, "gne": {"ablate": "pirate"}}).json()
         assert abl["gne"]["recipe"]["ablate"]["direction"] == "pirate"
@@ -538,10 +539,11 @@ def test_openai_api_sampling(session):
     app = create_app(session, warm=False, openai=True)
     msgs = [{"role": "user", "content": "Write one sentence about the moon."}]
     with TestClient(app, base_url="http://127.0.0.1") as cl:
-        greedy = cl.post("/v1/chat/completions", json={"messages": msgs, "max_tokens": 20}).json()
+        off = {"chat_template_kwargs": {"enable_thinking": False}}   # 思考なしを明示: session.generate(思考なし)と比べる
+        greedy = cl.post("/v1/chat/completions", json={"messages": msgs, "max_tokens": 20, **off}).json()
         assert greedy["gne"]["sampling"] is None
         assert greedy["choices"][0]["message"]["content"] == session.generate(None, msgs, max_tokens=20)["text"]
-        body = {"messages": msgs, "max_tokens": 20, "temperature": 1.0, "seed": 11}
+        body = {"messages": msgs, "max_tokens": 20, "temperature": 1.0, "seed": 11, **off}
         a, b = (cl.post("/v1/chat/completions", json=body).json() for _ in range(2))
         c = cl.post("/v1/chat/completions", json={**body, "seed": 12}).json()
         assert a["choices"][0]["message"]["content"] == b["choices"][0]["message"]["content"]

@@ -67,6 +67,12 @@ def _store_session(tmp_path, model_id="m1"):
     s.recipe_path = lambda x: Session.recipe_path(s, x)
     s.direction_path = lambda x: Session.direction_path(s, x)
     s.direction_set = lambda x: Session.direction_set(s, x)
+    # v0.11.0: 思考の切り替え(この偽のセッションのモデルのテンプレートには思考の欄が無い)
+    import contextlib
+    s.weights = SimpleNamespace(inkling=None)
+    s.think_mode = lambda thinking=None, effort=None: (False, None)
+    s.thinking_scope = lambda on, effort=None: contextlib.nullcontext()
+    s._template_switch = lambda: False
     return s
 
 

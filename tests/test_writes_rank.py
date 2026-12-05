@@ -297,17 +297,17 @@ def test_pipeline_writes_settings_are_checked(tmp_path):
 
 
 def test_rank_fallback_for_hyper_connections():
-    """既定(rank を指定しない)の writes は、残差が複数本の流れのモデルでは causal に切り替えて理由を返す。指定したときはそのまま。"""
+    """残差が複数本の流れのモデル(hyper-connections)でも、既定の writes のまま実行する(流れごとの書き込みの倍率を読む。
+    unitwrites.hc_write_coefs)。注意の出力のあとに正規化がある層があれば、既定は causal に切り替えて理由を返す。指定したときはそのまま。"""
     from gne.api import Session
-    hc = SimpleNamespace(weights=SimpleNamespace(field=lambda k, d=None: 4 if k.endswith("hyper_connection.count") else d),
-                         meta=SimpleNamespace(arch="qwen4exp"))
     li = lambda m, pn: SimpleNamespace(index=0, mixer=m, post_norm_mixer=pn)  # noqa: E731
+    hc = SimpleNamespace(weights=SimpleNamespace(field=lambda k, d=None: 4 if k.endswith("hyper_connection.count") else d,
+                                                 arch=SimpleNamespace(layers=[li("attention", "")]), n_main=1),
+                         meta=SimpleNamespace(arch="qwen4exp"))
     one = SimpleNamespace(weights=SimpleNamespace(field=lambda k, d=None: d, arch=SimpleNamespace(layers=[li("attention", "")]), n_main=1),
                           meta=SimpleNamespace(arch="qwen35"))
     p = {"rank": "writes"}
-    assert Session._rank_fallback(hc, p, False) and p["rank"] == "causal"
-    p = {"rank": "writes"}
-    assert Session._rank_fallback(hc, p, True) is None and p["rank"] == "writes"      # 指定したときは切り替えない
+    assert Session._rank_fallback(hc, p, False) is None and p["rank"] == "writes"     # 流れが複数本でも、書き込みの量のまま
     p = {"rank": "writes"}
     assert Session._rank_fallback(one, p, False) is None and p["rank"] == "writes"
     # v0.9.0: 注意の出力のあとに正規化がある層があれば、既定は causal に切り替える(「確かめていない」? の層だけなら切り替えない)
@@ -549,7 +549,7 @@ def test_pipeline_holdout(session):
     spec = {"name": "pho", "system_a": d["system_a"], "system_b": d["system_b"], "user_prompts": d["user_prompts"],
             "validate": {k: v for k, v in d["validate"].items() if k != "prompts"},
             "pipeline": {"verify_top": 6, "verify_sample": 0, "n_units": [3], "max_examples": 8, "check_replies": 2,
-                         "check_tokens": 8, "target": "B", "holdout": True}}
+                         "check_tokens": 8, "target": "B", "holdout": True, "thinking": False}}   # 思考なし(思考の途中で切れた質問が外れない)
     out = session.heads_pipeline(spec)
     n = len(d["user_prompts"])
     assert out["n_prompts"] == (n + 1) // 2 and out["holdout"]["n_a"] == min(8, n // 2)

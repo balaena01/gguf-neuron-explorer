@@ -132,7 +132,12 @@ export class EvalView {
     const ink = this.inkling() || thinkOn;                            // Inkling 2・思考あり: 問題の数・思考の上限の欄と説明。対照の欄は使えない
     this.$("#evx-ink").classList.toggle("hidden", !ink);
     this.$("#evx-ink-note").classList.toggle("hidden", !this.inkling());
-    for (const id of ["#evx-rc-n", "#evx-hc-n"]) { const el = this.$(id); el.disabled = ink; if (ink) el.value = "0"; }
+    for (const id of ["#evx-rc-n", "#evx-hc-n"]) {                      // 対照の欄: 使えない間は 0 にして、入れてあった数は覚えておく(思考なしに戻したら戻す)
+      const el = this.$(id);
+      if (ink && !el.disabled) { el.dataset.keep = el.value; el.value = "0"; }
+      else if (!ink && el.disabled && el.dataset.keep !== undefined) { el.value = el.dataset.keep; delete el.dataset.keep; }
+      el.disabled = ink;
+    }
     if (ink && !this.inkInit) { this.inkInit = true; if (this.$("#evx-doses").value === "0,0.25,0.5,0.75,1") this.$("#evx-doses").value = "0,1"; }
     if (this.sent) {                                                // 送られたレシピ(外すと今のレシピに戻る)
       rc.innerHTML = `${esc(t("送られたレシピ {name}", { name: this.sent.label || this.sent.recipe }))} <button class="small quiet" id="evx-unsend" title="${t("送られたレシピを外して、今のレシピで評価する")}">${t("外す")}</button>`;
@@ -201,7 +206,10 @@ export class EvalView {
   send({ recipe, doses = null, random_controls = null, label = null }) {
     this.sent = { recipe, label };
     if (doses) this.$("#evx-doses").value = doses.join(",");
-    if (random_controls !== null) this.$("#evx-rc-n").value = String(random_controls);
+    if (random_controls !== null) {                                     // 対照の欄が使えない間(思考あり)は、覚えておく数として入れる
+      const el = this.$("#evx-rc-n");
+      if (el.disabled) el.dataset.keep = String(random_controls); else el.value = String(random_controls);
+    }
     this.$("#evx-status").textContent = t("送られたレシピを評価します。強さ・比べる用の数を確かめて「eval」を押してください");
     if (this.steps) this.steps.select("main");
     this.refresh();

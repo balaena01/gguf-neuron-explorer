@@ -48,7 +48,6 @@ const mixerLabel = (li) => MIXER[li.mixer];
 // このモデルで書き込みの量での順位づけ(rank writes)を実行しない理由(実行できれば null)。サーバーの既定の切り替え(_rank_fallback)と同じ条件
 function writesBlocked(arch) {
   if (!arch) return null;
-  if (arch.hc_streams) return t("このモデルは残差が {n} 本の流れ(hyper-connections)なので、書き込みの量での順位づけは実行しません(未対応)。止めて選ぶ流れで実行し、切り替えたことを結果に出します。", { n: arch.hc_streams });
   const pn = (arch.layers || []).filter((li) => li.mixer === "attention" && li.post_norm_mixer && li.post_norm_mixer !== "?").length;
   if (pn) return t("このモデルでは注意の層 {n} 個で出力のあとに正規化があるので、書き込みの量での順位づけは実行しません(点数が残差での寄与を表さないため)。止めて選ぶ流れで実行し、切り替えたことを結果に出します。正規化を補正した点数が次の版で入るまでの扱いです。", { n: pn });
   return null;

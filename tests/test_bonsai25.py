@@ -181,3 +181,21 @@ def test_real_rotation_and_projection(tmp_path):
         assert p["columns_touched"] == 1024 and p["codes_changed"] > 0 and np.isfinite(p["edit_kept"])
     finally:
         s.close()
+
+
+def test_other_bakes_stop_on_rotated_weights():
+    """重みを回した向きで持つモデルでは、gain・ablate・鍵つきの書き込みの焼き込みは、書く前に止まる(回した向きに直さずに書くと、
+    読み込めて応答も出る、違う重みになる)。LoRA は止めない。ふつうのモデルでは何もしない。"""
+    from types import SimpleNamespace
+    import pytest
+    from gne.api import Session
+    from gne.steer import GneError
+    rot = SimpleNamespace(weights=SimpleNamespace(hadamard=object()))
+    plain = SimpleNamespace(weights=SimpleNamespace(hadamard=None))
+    with pytest.raises(GneError, match="prism.hadamard"):
+        Session._no_rotated_bake(rot, "gain の焼き込み")
+    assert Session._no_rotated_bake(plain, "gain の焼き込み") is None
+    import inspect
+    for fn in (Session.gain, Session.ablate):                       # 入口が、焼き込みのときに確かめを呼んでいる
+        assert "_no_rotated_bake" in inspect.getsource(fn)
+

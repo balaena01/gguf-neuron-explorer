@@ -511,7 +511,7 @@ def test_u2_live_api(tmp_path):
     s = Session(MODEL, root=tmp_path)
     c = TestClient(create_app(s, warm=False))
     msgs = [{"role": "user", "content": "Who are you?"}]
-    ev = _sse_events(c, "/api/steer", {"max_tokens": 8, "columns": [
+    ev = _sse_events(c, "/api/steer", {"max_tokens": 8, "thinking": False, "columns": [      # 思考なし(下で、ふつうの生成と比べる)
         {"units": ["14:100:-2"], "messages": msgs}, {"units": [], "messages": msgs}, {"units": ["14:100:+2"], "messages": msgs}]})
     kinds = [e["type"] for e in ev]
     assert kinds[0] == "start" and kinds[1] == "gpu" and kinds[-1] == "done"
@@ -1235,7 +1235,8 @@ def test_u2_recipe_chat_fires_in_browser(server, browser):
     pg.fill("#ch-text", "Hello")
     pg.click("#ch-send")
     pg.wait_for_function("!document.querySelector('#ch-send').disabled", timeout=120000)
-    cells = pg.evaluate("[...document.querySelectorAll('.ch-cell .txt')].map(e => e.textContent)")
+    # 列ごとの返事(思考ありが既定のモデルでは、1 列の中に思考の欄と答えの欄がある。6 トークンでは思考の途中まで)
+    cells = pg.evaluate("[...document.querySelectorAll('.ch-cell')].map(e => [...e.querySelectorAll('.txt')].map(x => x.textContent).join(''))")
     assert len(cells) == 3 and all(cells), cells
     assert "秒で 3 列を生成" in pg.evaluate("document.querySelector('#ch-status').textContent")
     _open_list(pg, "fires")
@@ -3036,7 +3037,12 @@ def test_pipeline_api_and_panel(pipe_server, browser):
         pg.click(f"{res} table.pp-cmp [data-eval='3']")
         pg.wait_for_function("document.querySelector('#views button[aria-current=true]').dataset.view === 'eval'", timeout=10000)
         pg.wait_for_selector("#evx-unsend", timeout=10000)                               # 送られたレシピが入った
-        assert pg.input_value("#evx-doses") == "0,1" and pg.input_value("#evx-rc-n") == "8"
+        # このモデル(Qwen3)は思考ありが既定: 評価も思考ありで、ランダムな向きとは比べない(欄は 0 で、変えられない)。
+        # 思考なしにすると、送られた本数(8)を入れられる
+        assert pg.input_value("#evx-doses") == "0,1" and pg.is_checked("#evx-think")
+        assert pg.input_value("#evx-rc-n") == "0" and pg.is_disabled("#evx-rc-n")
+        pg.uncheck("#evx-think")
+        assert pg.input_value("#evx-rc-n") == "8" and not pg.is_disabled("#evx-rc-n")
         assert "ppx-n3" in pg.inner_text("#evx-rc") and not [b for b in posts if b["kind"] == "eval"]
         _dialogs(pg, "dismiss", once=True)                                        # 見積もりの確認でやめたら投げない(送られたレシピは残る)
         pg.click("#evx-go")
@@ -3047,7 +3053,7 @@ def test_pipeline_api_and_panel(pipe_server, browser):
         pg.wait_for_function("document.querySelector('#evx-status').textContent.length > 0 && !document.querySelector('#evx-unsend')", timeout=10000)
         ev = [b for b in posts if b["kind"] == "eval"]
         assert ev and ev[0]["params"]["recipe"].endswith("ppx.alloc-n3.yaml") and ev[0]["params"]["doses"] == [0, 1] \
-            and ev[0]["params"]["random_controls"] == 8 and "units" not in ev[0]["params"]
+            and ev[0]["params"]["random_controls"] == 8 and "units" not in ev[0]["params"] and ev[0]["params"]["thinking"] is False
         pg.click("#views button[data-view=chips]")
         _step(pg, "chips", "alloc")
         pg.click(f"{res} table.pp-cmp a.pp-head >> nth=0")                                 # ヘッドの名前から HEAD パネル(Causal)
@@ -3090,6 +3096,12 @@ def test_pipeline_api_and_panel(pipe_server, browser):
         pg.fill("#pp-tl", "1")
         _step(pg, "chips", "input")
         pg.fill("#pp-hard", "4")
+        # 思考の欄(このモデルのテンプレートは既定で思考する): 既定で印あり・位置は答えの始まり。外すと質問の最後に戻る。
+        # ここでは思考なしで流す(この一括の欄と結果の表を見るテスト。思考ありの位置は tests/test_thinking.py と Bonsai で確かめた)
+        assert pg.evaluate("document.querySelector('#pp-think').checked") and pg.evaluate("document.querySelector('#pp-pos').value") == "answer"
+        _step(pg, "chips", "input")
+        pg.uncheck("#pp-think")
+        assert pg.evaluate("document.querySelector('#pp-pos').value") == "last"
         pg.evaluate("window.gne.directionView.pipe.data = null; document.querySelector('#pp-result').innerHTML = ''")
         _step(pg, "chips", "input")
         pg.click("#pp-go")
@@ -3098,7 +3110,8 @@ def test_pipeline_api_and_panel(pipe_server, browser):
         pp = [b for b in posts if b["kind"] == "head_pipeline"]
         assert len(pp) == 2 and pp[1]["params"]["yes"] is True                           # 見積もりを確かめてから投げ直す
         p = pp[0]["params"]
-        assert (p["n_heads"], p["max_examples"], p["top_layers"], p["hard"], p["positions"]) == ([3, 2], 8, 1, 4, "last") and "target" not in p
+        assert (p["n_heads"], p["max_examples"], p["top_layers"], p["hard"]) == ([3, 2], 8, 1, 4) and "target" not in p
+        assert p["thinking"] is False and "positions" not in p                       # 位置を選んでいない: サーバーの既定(思考なしは last)
         assert p["rank"] == "causal" and not ({"unit_kinds", "n_units", "verify_top", "check_replies", "holdout"} & set(p))
         assert p["spec"]["name"] == "pirate" and len(p["spec"]["user_prompts"]) == 8
         # 目標の欄: 数のほかに B(B 側の平均)と mid。読めない書き方は投げない
@@ -3912,11 +3925,16 @@ def test_pipeline_from_direction_field(pipe_server, browser):
             pg.evaluate("document.querySelector('#pp-more-dir').open = true")
             opts = pg.evaluate("[...document.querySelectorAll('#pp-fromdir option')].map(o => o.value)")
             assert opts[0] == "" and {"gdir", "rdir"} <= set(opts)
-            pg.select_option("#pp-fromdir", "rdir")                                         # 応答で作った方向: 位置が違うので押せない
+            # 作り済みの方向を選ぶと、位置と思考を、その方向を作ったときのものに合わせる(応答で作った方向 → response、思考なし)
+            pg.select_option("#pp-fromdir", "rdir")
+            assert pg.input_value("#pp-pos") == "response" and not pg.is_checked("#pp-think")
+            assert not pg.evaluate("document.querySelector('#pp-go').disabled")
+            pg.select_option("#pp-pos", "last")                                            # 自分で違う位置にすると押せない(理由が出る)
             assert pg.evaluate("document.querySelector('#pp-go').disabled")
             if lang == "ja":
                 assert "「response」の位置で作った方向で" in pg.evaluate("document.querySelector('#pp-fromdir-note').textContent")
-            pg.select_option("#pp-fromdir", "gdir")
+            pg.select_option("#pp-fromdir", "gdir")                                         # 質問の最後で作った方向: last に合わせる
+            assert pg.input_value("#pp-pos") == "last" and not pg.is_checked("#pp-think")
             assert not pg.evaluate("document.querySelector('#pp-go').disabled")
             if lang == "ja":
                 assert "方向を作った対照集合: geo_src.yaml" in pg.evaluate("document.querySelector('#pp-fromdir-note').textContent")
@@ -3955,9 +3973,10 @@ def test_pipeline_from_direction_field(pipe_server, browser):
 
 @pytest.mark.model
 def test_pipeline_rank_default_when_writes_cannot_run(pipe_server, browser):
-    """書き込みの量での順位づけを実行しないモデル(残差が複数本の流れ・注意の出力のあとに正規化)では、CHiPS の欄の既定が
+    """書き込みの量での順位づけを実行しないモデル(注意の出力のあとに正規化)では、CHiPS の欄の既定が
     「止めて選ぶ」になり、書き込みの量は選べず、理由が出る。既定のまま流すときは rank を送らない(サーバーが切り替えて、結果に
-    rank_note を入れる)。自分で「止めて選ぶ」を選んだら rank を送る。構造の情報を真似て確かめる(実物の qwen4exp では確かめていない)。"""
+    rank_note を入れる)。自分で「止めて選ぶ」を選んだら rank を送る。構造の情報を真似て確かめる。残差が複数本の流れ(hyper-connections)
+    のモデルは、書き込みの量のまま実行する。"""
     url = pipe_server
     errors = []
     pg = _open_page(browser, errors)
@@ -3973,9 +3992,12 @@ def test_pipeline_rank_default_when_writes_cannot_run(pipe_server, browser):
             "note: document.querySelector('#pp-rank-blocked').hidden ? null : document.querySelector('#pp-rank-blocked').textContent, "\
             "p: window.gne.directionView.pipe.params() }))()"
     refresh = "document.querySelector('#pp-rank').value = 'writes'; window.gne.directionView.pipe.rankForced = false; window.gne.directionView.pipe.rankFields()"
-    for mimic, word in (("window.gne.arch.hc_streams = 4", "hyper-connections"),
-                        ("window.gne.arch.hc_streams = 0; for (const li of window.gne.arch.layers) if (li.mixer === 'attention') li.post_norm_mixer = 'post_attention_norm'",
-                         "正規化")):
+    pg.evaluate("window.gne.arch.hc_streams = 4")                                        # 流れが複数本: 書き込みの量のまま
+    pg.evaluate(refresh)
+    st = pg.evaluate(state)
+    assert st["v"] == "writes" and not st["dis"] and st["note"] is None and st["p"]["rank"] == "writes", st
+    for mimic, word in (("window.gne.arch.hc_streams = 0; for (const li of window.gne.arch.layers) if (li.mixer === 'attention') li.post_norm_mixer = 'post_attention_norm'",
+                         "正規化"),):
         pg.evaluate(mimic)
         pg.evaluate(refresh)
         st = pg.evaluate(state)

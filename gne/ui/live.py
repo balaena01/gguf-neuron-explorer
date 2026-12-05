@@ -132,17 +132,24 @@ class Live:
                             if think_on:                               # 思考はテンプレートが開いた <think> の中から始まる
                                 q.put({"type": "text", "col": i, "text": marks.LEAD})
 
-                            def cb(_si, tok, _i=i, _dec=dec, _marks=marks):
+                            sent = [marks.LEAD] if think_on else []   # 流した断片(最後に、全文との差を足す)
+
+                            def cb(_si, tok, _i=i, _dec=dec, _marks=marks, _sent=sent):
                                 if stop.is_set():
                                     raise _Stopped()
                                 mark = _marks.piece(tok) if _marks is not None else None
                                 piece = _dec.decode(b"", final=True) + mark if mark is not None else _dec.decode(e.token_bytes(tok))
                                 if piece:
+                                    _sent.append(piece)
                                     q.put({"type": "text", "col": _i, "text": piece})
                             try:
                                 out, winfo = generate_when(e, ctx, msgs, vecs, w, max_tokens=max_tokens, on_token=cb,
                                                            lora=self.s.lora_for(r), sampling=sampling)
                                 text = marks.render(e, out.token_ids) if marks is not None else out.text
+                                so_far = "".join(sent)
+                                if marks is not None and text.startswith(so_far) and len(text) > len(so_far):
+                                    # 思考の途中で長さの上限に当たった返事は、全文では思考の欄を閉じる。流した断片にも同じ閉じを足す
+                                    q.put({"type": "text", "col": i, "text": text[len(so_far):]})
                                 rt = None
                                 if marks is not None:                  # 思考の長さ(画面の思考の欄の見出し)
                                     rt = reasoning_count(marks, out.token_ids)

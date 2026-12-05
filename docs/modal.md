@@ -44,6 +44,22 @@ gne modal cost
 | 結果(`GNE_ROOT`) | `/data/gne` | `gne-data` |
 | `gne modal put` で上げたもの | `/data/inputs` | `gne-data` |
 
+## 新しい llama.cpp を使う
+
+イメージは llama-cpp-python 0.3.36 を CUDA つきでビルドする。その中の llama.cpp がまだ読めないモデル(Qwen4-35B-A3B など)は、`gne modal …` を呼ぶときに、使いたい ggml-org/llama.cpp のコミットを環境変数で渡す。
+
+```
+export GNE_MODAL_LLAMA_CPP=59b716523f1ba73be12a9f0f51eb4c072b7fa523     # 2026-12-03。Qwen4-35B-A3B を読める
+gne modal fetch unsloth/Qwen4-35B-A3B-GGUF --include 'UD-Q8_K_XL/*'
+gne modal run --gpu RTX-PRO-6000 --memory 98304 -- verify -m /models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --layer 20
+gne modal serve --gpu RTX-PRO-6000 --memory 98304 -m /models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+```
+
+- イメージは、そのコミットの llama.cpp を CUDA つきでビルドし(初回だけ、15 分ほど。GPU は使わない)、llama-cpp-python の中のライブラリと入れ替え、バインディングを `third_party/sensenova-loop/official/llama-cpp-python-0.3.36-llama-cpp-1.0.patch` で llama.cpp 1.0 に合わせる。`llama-server` も `/opt/llama.cpp/build/bin` にビルドする(自分のスクリプトから使える)。
+- GPU の世代は 80(A100)・86・89(L40S)・90(H100)向けにビルドする。RTX PRO 6000 でも動く(確かめた)。
+- 変数を付けないと、今までどおり 0.3.36 に同梱の llama.cpp を使う。コミットを変えると、イメージを作り直す。
+- 名前を足す patch が要るモデル(Inkling 2、SenseNova-Loop)には、まだ使えない(patch を当てる段が無い)。
+
 ## UI で見る
 
 ```

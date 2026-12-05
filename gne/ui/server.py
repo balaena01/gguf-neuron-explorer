@@ -305,6 +305,11 @@ def create_app(session, *, warm: bool = True, openai: bool = False) -> FastAPI:
         確かめた部品には、確かめの段で測った値を添える。"""
         return data.pipeline_writes(name, top=top)
 
+    @app.get("/api/pipelines/{name}/remaining")
+    def pipeline_remaining(name: str, row: str):
+        """一括の配分の表の 1 行で、A 側の質問ごとの射影の値と、目標を超えて残った質問(CHiPS の結果の「残り」の数から開く)。"""
+        return data.pipeline_remaining(name, row)
+
     @app.get("/api/candidates")
     def candidates():
         """強さの候補(heads_candidates のジョブ)の保存済みの結果。"""

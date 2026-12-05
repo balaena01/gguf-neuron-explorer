@@ -140,8 +140,9 @@ def test_random_controls_zero_is_unchanged(session, tmp_path):
     # eval: random_controls=0 は従来どおり(ctrl なし)、入れても本体の行は同じ
     suite = _mini_suite(tmp_path)
     r1 = session.recipe(units=["14:100:+1.5"], name="c03")
-    e0 = session.eval(r1, doses=[1.0], suite=suite, name="c03-a")
-    e1 = session.eval(r1, doses=[1.0], suite=suite, name="c03-b", random_controls=2)
+    # 思考なしで比べる(思考ありの評価は、ランダムな対照とまだ比べられない。対照を頼むと、既定は思考なしに切り替わる)
+    e0 = session.eval(r1, doses=[1.0], suite=suite, name="c03-a", thinking=False)
+    e1 = session.eval(r1, doses=[1.0], suite=suite, name="c03-b", random_controls=2, thinking=False)
     assert e0["random_controls"] == 0 and e1["random_controls"] == 2
     for x, y in zip(e0["rows"], e1["rows"], strict=True):
         assert "ctrl" not in x and x["capability"] == y["capability"] and x["ppl_mean"] == y["ppl_mean"]

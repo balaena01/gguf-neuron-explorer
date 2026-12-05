@@ -200,3 +200,12 @@ def test_real_model_answer_position():
     k, a = f.split(list(r.token_ids))
     assert pos == [len(ids) + a - 1] and r.token_ids[k] == f.close_id
     assert e.token_text(int(r.token_ids[a]), special=True).strip()                # the next token is a real answer token
+
+
+def test_default_position_with_thinking():
+    """A run with thinking defaults to `answer`; without thinking the caller's default (`last`) stays; an explicit choice wins."""
+    from gne.think import default_positions
+    assert default_positions(True, None) == ("answer", True)
+    assert default_positions(True, "") == ("answer", True)
+    assert default_positions(False, None) == (None, False)
+    assert default_positions(True, "last") == ("last", False) and default_positions(False, "response") == ("response", False)

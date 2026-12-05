@@ -71,6 +71,7 @@ class MetaModel(_Strict):
     cvec_supported: bool = True
     is_split: bool = False
     hc_streams: int = 0
+    thinking: dict[str, Any] | None = None      # v0.11.0: <think> の形のテンプレートの切り替え({switch, default, effort_numeric})
 
 
 class LoadInfo(_Strict):
@@ -417,6 +418,13 @@ class EvalRow(_Strict):                         # §6.14 gne eval の 1 倍率
     rate_null_pct: float | None = None
     keyed: dict[str, Any] | None = None         # CHANGE-07 E.1: 目的の層の書き込みたい位置・書き込みたくない位置・dont_touch の r̂ 方向の変化と eval の選択性
     notes: list[str] | None = None              # V29: 対照を超えていないときの明示
+    # 思考ありの評価・Inkling 2(返事を読む指標を答えで測る): 思考の途中で切れた数など、無介入の返事を読ませた対数確率と、その下がり
+    broken: dict[str, Any] | None = None
+    reply_logprob: float | None = None
+    answer_logprob: float | None = None
+    reply_logprob_n: int | None = None
+    reply_logprob_drop: float | None = None
+    answer_logprob_drop: float | None = None
 
 
 class EvalOut(Envelope):
@@ -439,6 +447,8 @@ class EvalOut(Envelope):
     notes: list[str] | None = None
     proj_correction: str | None = None          # v0.9.0: 射影・ablate を補正つき(postnorm)で当てたか、補正なし(none)か
     proj_forecast: list[dict[str, Any]] | None = None   # v0.9.0: 正規化のある層の射影の、倍率ごとの効きの見込み
+    thinking: dict[str, Any] | None = None      # v0.11.0: 思考ありで測ったか({on, effort})
+    inkling: dict[str, Any] | None = None       # 答えで測る評価(Inkling 2・思考あり)の扱い: 測ったもの・思考の上限など
 
 
 class DirectionLayer(_Strict):
@@ -683,6 +693,8 @@ class ChatReply(_Strict):
     text: str
     finish: Literal["eog", "length"]
     n_gen: int
+    answer: str | None = None                   # v0.11.0: 思考ありのとき、</think> の後の答え(思考の途中で切れたら空)
+    reasoning_tokens: int | None = None         # v0.11.0: 思考に使ったトークンの数
 
 
 class ChatTurn(_Strict):
@@ -700,6 +712,7 @@ class ChatOut(Envelope):
     system: str | None
     turns: list[ChatTurn]
     sampling: dict[str, float] | None = None
+    thinking: dict[str, Any] | None = None      # v0.11.0: 思考ありで描いたとき({on, effort})
 
 
 class DossierSweep(_Strict):
@@ -1053,6 +1066,16 @@ class BehaveOut(Envelope):                      # gne behave(振る舞いを数�
     runs: list[dict]
 
 
+class HeadsRemainingOut(Envelope):              # gne heads remaining(配分の表の 1 行で、残った A 側の質問)
+    model_config = ConfigDict(extra="allow")
+    name: str
+    row: str
+    threshold: float
+    n: int
+    remain: int
+    rows: list[dict[str, Any]]
+
+
 class HeadsWritersOut(Envelope):                # gne heads writers(方向の差を書き手で分ける)
     model_config = ConfigDict(extra="allow")
     name: str
@@ -1119,6 +1142,8 @@ class HeadsPipelineOut(Envelope):               # gne heads pipeline(方向 → 
     arch_defaults: dict[str, Any] | None = None  # この arch だけの既定を使ったとき、その中身(sensenova_loop の測る層など)
     rank: str | None = None                      # どちらの選び方で流したか: writes(v0.8.0 からの既定)/ causal(v0.7.0 まで)
     rank_note: str | None = None                 # 既定の rank writes に未対応のモデルで causal に切り替えたときの理由
+    thinking: dict[str, Any] | None = None       # v0.11.0: 思考ありで流したか({on, effort})
+    positions_default: str | None = None         # v0.11.0: 思考ありの既定の位置(answer)を使ったら "thinking"
     postnorm: dict[str, Any] | None = None       # v0.9.0: 組の射影が注意の出力のあとに正規化がある層に当たるとき(layers・unsure_layers・note)
     unused_settings: list[str] | None = None     # rank writes で使わない、rank causal だけの設定を渡したとき(n_heads・hard など)
     writes: dict[str, Any] | None = None         # rank writes: 書き込みの順位づけのまとめ(選ぶ層・A−B の差・種類ごとの数と和・保存先)
@@ -1581,7 +1606,7 @@ COMMAND_SCHEMAS: dict[str, type[Envelope]] = {
     "connections": ConnectionsOut, "worker": WorkerOut, "writers": WritersOut, "writers-export": WritersExportOut,
     "direction score": DirectionScoreOut, "heads causal": HeadsCausalOut, "heads writers": HeadsWritersOut, "behave": BehaveOut, "heads allocate": HeadsAllocateOut,
     "headproj export": GainOut, "headproj check": HeadprojCheckOut, "heads pipeline": HeadsPipelineOut, "heads writes": HeadsWritesOut,
-    "heads geometry": HeadsGeometryOut,
+    "heads geometry": HeadsGeometryOut, "heads remaining": HeadsRemainingOut,
     "heads candidates": HeadsCandidatesOut,
     "heads refine": HeadsRefineOut, "fieldtest": FieldtestOut,
     "heads visits": HeadsLoopOut, "heads loop-pipeline": HeadsLoopOut, "heads loop-merge": HeadsLoopOut, "heads measure": HeadsLoopOut,

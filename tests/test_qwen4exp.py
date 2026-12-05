@@ -257,7 +257,67 @@ def test_attention_capture_on_both_mixers(session):
 def pipeline(session, tmp_path_factory):
     p = tmp_path_factory.mktemp("spec") / "spec.json"
     p.write_text(json.dumps(SPEC))
-    return session.heads_pipeline(p, rank="causal", n_heads=[4, 2], max_examples=8, top_layers=2)
+    # 思考なしで描く(このテストの組は、質問の最後の位置で作った方向が前提。乱数の重みは思考の欄をまともに書かない)
+    return session.heads_pipeline(p, rank="causal", n_heads=[4, 2], max_examples=8, top_layers=2, thinking=False)
+
+
+def test_rank_writes_reads_the_stream_multipliers(session, tmp_path):
+    """書き込みの量での順位づけ: 流れごとの書き込みの倍率を、流れを並べた残差から読む。注意の出力・MLP の出力・n-gram の埋め込みに
+    倍率を掛けて足すと、捕まえた残差(流れの平均)の層ごとの差になる(層 1 = n-gram を足す層も)。流れは既定の rank writes で通る。"""
+    p = tmp_path / "spec.json"
+    p.write_text(json.dumps(SPEC))
+    r = session.heads_pipeline(p, n_units=[4, 2], max_examples=8, check_replies=0)
+    assert r["rank"] == "writes" and not r.get("rank_note") and r["recommended"]["units"]
+    hc = r["writes"]["hc"]
+    assert hc["streams"] == 4 and hc["ngram_layers"] == [1]
+    assert hc["cos_min_attn"] > 0.9999 and hc["cos_min_mlp"] > 0.9999 and hc["fit_rel_max_attn"] < 1e-4 and hc["fit_rel_max_mlp"] < 1e-4
+    assert r["writes"]["check"]["layer_rel_max"] < 1e-4 and r["writes"]["check"]["attn_rel_max"] < 1e-4
+
+
+def test_stream_multipliers_with_a_closed_stream():
+    """倍率が 0 の流れ(実物の Qwen4-35B-A3B にある)は、足された量が 0 で向きが決まらない。確かめは、説明できない分(fit)で見て、
+    向きの一致は倍率のある流れだけで数える。倍率の平均は正しく読む。"""
+    from gne.unitwrites import hc_write_coefs
+    rng = np.random.default_rng(0)
+    T, hc, n = 5, 4, 32
+    prev = rng.standard_normal((T, hc, n)).astype(np.float32)
+    ya, ym = rng.standard_normal((T, n)).astype(np.float32), rng.standard_normal((T, n)).astype(np.float32)
+    wa = np.array([0.0, 0.5, 1.0, 1.9], np.float32)[None].repeat(T, 0)
+    wm = rng.uniform(0.2, 1.8, (T, hc)).astype(np.float32)
+    noise = 1e-6 * rng.standard_normal((T, hc, n)).astype(np.float32)          # 丸めの誤差に当たるもの
+    mid = prev + wa[:, :, None] * ya[:, None, :] + noise
+    last = mid + wm[:, :, None] * ym[:, None, :]
+    got = {"hc_streams-2": prev.reshape(T * hc, n), "hc_combine-3": mid.reshape(T * hc, n), "hc_streams-3": last.reshape(T * hc, n),
+           "attn_output-3": ya, "ffn_out-3": ym}
+    ca, cm, (fit_a, cos_a), (fit_m, cos_m) = hc_write_coefs(got, 3, np.arange(T), hc, "attn_output-3")
+    np.testing.assert_allclose(ca, wa.mean(axis=1), atol=1e-5)
+    np.testing.assert_allclose(cm, wm.mean(axis=1), atol=1e-5)
+    assert fit_a < 1e-4 and fit_m < 1e-4 and cos_a > 0.9999 and cos_m > 0.9999
+
+
+def test_remaining_questions_of_a_set(session, pipeline, tmp_path):
+    """配分の表の行ごとに、A 側の質問ごとの射影の値を残す。heads remaining は、目標を超えたまま残った質問を、値の大きい順に、
+    質問の文つきで返す(数は表の「残り」と同じ)。止めて選ぶ流れと、書き込みの量の流れ(s=1 の組も)の両方。"""
+    from typer.testing import CliRunner
+    from gne.cli import app
+    a = pipeline["allocate"]
+    r = next(x for x in a["table"] if not x.get("skipped"))
+    d = session.heads_remaining(pipeline["name"], str(r["n_heads"]))
+    assert d["n"] == a["n_a"] == len(r["a_values"]) and d["remain"] == r["remain"] and d["has_text"]
+    vals = [x["value"] for x in d["rows"]]
+    assert vals == sorted(vals, reverse=True) and all(x["remains"] == (x["value"] > d["threshold"]) for x in d["rows"])
+    assert {x["text"] for x in d["rows"]} <= set(SPEC.get("user_prompts") or SPEC.get("prompts_a")) and all(x["base"] is not None for x in d["rows"])
+    p = tmp_path / "spec.json"
+    p.write_text(json.dumps({**SPEC, "name": "tiny_w"}))
+    w = session.heads_pipeline(p, n_units=[4, 2], max_examples=8, check_replies=0)
+    for key, row in [("s1", w["allocate"]["s1"])] + [(str(x["n_heads"]), x) for x in w["allocate"]["table"] if not x.get("skipped")]:
+        d = session.heads_remaining("tiny_w", key)
+        assert d["remain"] == row["remain"] and d["n"] == w["allocate"]["n_a"], key
+    out = CliRunner().invoke(app, ["--root", str(session.store.root), "--n-gpu-layers", "0", "heads", "remaining", "-m", str(session.weights.path),
+                                   "--name", "tiny_w", "--row", "s1", "--all"])
+    assert out.exit_code == 0 and "残った質問" in out.output, out.output
+    with pytest.raises(Exception, match="行"):
+        session.heads_remaining("tiny_w", "999")
 
 
 def test_pipeline_reaches_a_recipe(pipeline):
@@ -418,6 +478,35 @@ def test_ui_panels(server, browser, pipeline):
     assert errors == [] and bad == []
 
 
+def test_ui_remaining_questions_open_from_the_table(server, browser, pipeline):
+    """CHiPS の結果の配分の表: 「残り」の数を押すと、その組で残った A 側の質問の一覧が表の下に開く(質問の文・前後の値)。
+    「残った質問だけ」を外すと全部の質問が出て、もう一度押すと閉じる。"""
+    pg = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors, bad = [], []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    pg.on("response", lambda r: bad.append((r.status, r.url)) if r.status >= 500 else None)
+    pg.goto(server + "/")
+    pg.wait_for_function("window.gne && window.gne.overlayReady", timeout=60000)
+    pg.click("#views button[data-view=chips]")
+    pg.wait_for_function("window.gne.directionView && window.gne.directionView.mode === 'pipe'", timeout=60000)
+    pg.evaluate(f"window.gne.directionView.pipe.open('{pipeline['name']}')")
+    pg.wait_for_selector("[data-remain]", state="attached", timeout=60000)
+    row = next(x for x in pipeline["allocate"]["table"] if not x.get("skipped"))
+    sel = f"[data-remain='{row['n_heads']}']"
+    assert pg.evaluate(f"document.querySelector(\"{sel}\").textContent").strip().startswith(str(row["remain"]))
+    pg.evaluate(f"document.querySelector(\"{sel}\").click()")
+    pg.wait_for_selector(".pp-remain .pp-remain-only", state="attached", timeout=30000)
+    n_rows = "document.querySelectorAll('.pp-remain .pp-remain-t tbody tr').length"
+    assert pg.evaluate(n_rows) == row["remain"]
+    pg.evaluate("(() => { const c = document.querySelector('.pp-remain .pp-remain-only'); c.checked = false; c.dispatchEvent(new Event('change')); })()")
+    pg.wait_for_function(f"{n_rows} === {pipeline['allocate']['n_a']}", timeout=30000)
+    text = pg.evaluate("document.querySelector('.pp-remain').innerText")
+    assert all(q in text for q in SPEC["user_prompts"]), text
+    pg.evaluate(f"document.querySelector(\"{sel}\").click()")
+    pg.wait_for_function("!document.querySelector('.pp-remain')", timeout=30000)
+    assert errors == [] and bad == []
+
+
 def test_ui_expert_opens_into_its_neurons(server, browser):
     """1 点 = 1 専門家の地図: 開くと正面に来て中のニューロンが広がり、そのニューロンを指せて、戻すと元の点に戻る。"""
     pg = browser.new_page(viewport={"width": 1400, "height": 860})
@@ -502,6 +591,28 @@ def test_ui_hides_whole_expert_gain_on_a_split_file(server, browser):
     assert pg.query_selector("#expert-body [data-xk='0']") is None
 
 
+def test_split_bake_back_to_the_original_type_keeps_every_type(tmp_path):
+    """分割のままの焼き込みで「元の量子化の型に戻す」(via_f16)を選ぶと、書き換えたテンソルも元と同じ型・同じ大きさで書く
+    (llama-quantize は通さない)。前は既定の Q8_0 で書かれ、16 ビットのテンソルが 8 ビットになった。"""
+    from gne.api import Session
+    from gne.gguf_fast import FastGGUF
+    (tmp_path / "split").mkdir()
+    first = tiny.write(tmp_path / "split/tiny.gguf", split_tensors=120)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(SPEC))
+    s = Session(first, root=tmp_path / "r", n_gpu_layers=0, n_ctx=1024)
+    try:
+        p = s.heads_pipeline(spec, rank="causal", n_heads=[4, 2], max_examples=8, top_layers=2, thinking=False)
+        rec = s.recipe(path=p["recommended"]["recipe"])
+        d = s.headproj_export(rec, tmp_path / "out" / "same.gguf", bake=True, via_f16=True)
+        assert d["requant"] == "keep" and d["modified"]
+        src = {t.name: (t.tensor_type, t.n_bytes) for t in FastGGUF(first).tensors}
+        got = {t.name: (t.tensor_type, t.n_bytes) for t in FastGGUF(d["path"]).tensors}
+        assert got == src
+    finally:
+        s.close()
+
+
 def test_chips_runs_on_a_split_file(tmp_path):
     """実物は分割ファイルなので、そのまま pipeline → LoRA まで通す。1 ファイル版に同じ LoRA を当てた出力と一致する。"""
     from gne.api import Session
@@ -516,7 +627,7 @@ def test_chips_runs_on_a_split_file(tmp_path):
     s = Session(first, root=tmp_path / "r1", n_gpu_layers=0, n_ctx=1024)
     s1 = Session(one, root=tmp_path / "r2", n_gpu_layers=0, n_ctx=1024)
     try:
-        p = s.heads_pipeline(spec, rank="causal", n_heads=[4, 2], max_examples=8, top_layers=2)
+        p = s.heads_pipeline(spec, rank="causal", n_heads=[4, 2], max_examples=8, top_layers=2, thinking=False)
         lora = tmp_path / "x.lora.gguf"
         export_proj_lora(s.weights, Recipe.load(p["recommended"]["recipe"]), lora, s.direction_set)
         ids = s.engine.tokenize(TEXT, add_special=False, parse_special=False)

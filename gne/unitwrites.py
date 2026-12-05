@@ -139,8 +139,6 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     from .reverse import combine, side_interventions
     t0 = time.perf_counter()
     e, w = session.engine, session.weights
-    if e.hc_streams:
-        raise GneError("ARCH_UNSUPPORTED", "残差が複数本の流れのモデル(hyper-connections)の書き込みの順位づけは未対応です")
     S = int(select_layer)
     n_layer = session.weights.n_main                    # MTP(nextn)の層は本流で実行されないので数えない
     if not 1 <= S <= n_layer - 2:
@@ -195,6 +193,15 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         | {f"l_out-{L}" for L in exec_layers}         # 層ごとの残差の差(更新のベクトルの確かめ)
     for L in mhc:
         want |= {f"mhc_attn_gates-{L}", f"mhc_ffn_gates-{L}"}
+    hc = int(e.hc_streams or 0)
+    hc_ple = {int(x) for x in (w.field(f"{w.meta.arch}.ple.layers", None) or [])} if hc else set()
+    hc_chk: dict[str, list] = {"attn": [], "mlp": []}     # 層・質問ごとの (fit, cos)。hc_write_coefs
+    if hc:                                           # 残差が複数本の流れ: 流れごとの書き込みの倍率を、流れを並べた残差から読む(hc_write_coefs)
+        want |= {f"hc_streams-{L}" for L in exec_layers} | {f"hc_combine-{L}" for L in exec_layers} | {"hc_init"} \
+            | {f"{n}-{L}" for L in hc_ple for n in ("ple_gated_value", "ple_conv_out")}
+        lacking_mix = [L for L in exec_layers if L not in mixn]
+        if lacking_mix:
+            raise GneError("ARCH_UNSUPPORTED", f"層 {lacking_mix[:6]} の注意の出力(残差に足す前)が捕捉できません")
     probe.set_wanted(lambda nm: nm in want)
     lacking_heads = [L for L in head_exec if L not in hon and (L in hl or (shared and plan is not None and plan.stored(L) in hl))]
     if lacking_heads:
@@ -206,7 +213,8 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     scale = w.meta.ffn_down_scale or {}
     # 質問ごと: 層ごとの (c·ヘッドの出力) の位置の平均 (n_in,)、(c·活性) の位置の平均 (n_ff,)、捕まえた出力の位置の平均 (n_embd,)
     per = {s: {"mx": {L: [] for L in hon}, "ma": {L: [] for L in act if act[L]}, "mo": {L: [] for L in mixn},
-               "fo": {L: [] for L in ffnn}, "lo": {L: [] for L in exec_layers}, "pS": []} for s in "AB"}
+               "fo": {L: [] for L in ffnn}, "lo": {L: [] for L in exec_layers}, "pl": {L: [] for L in hc_ple}, "pS": []} for s in "AB"}
+    n_embd_ = session.meta.n_embd
     total, done = len(items["A"]) + len(items["B"]), 0
     try:
         for side in "AB":
@@ -227,6 +235,14 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                             raise GneError("ARCH_UNSUPPORTED", f"層 {L} のルーターの値(2 本の流れへの書き込みの重み)が捕捉できません")
                         ca = ga[rr, :2].astype(np.float64).mean(axis=1)
                         cm = gf[rr, :2].astype(np.float64).mean(axis=1)
+                    if hc:
+                        ca, cm, chk_a, chk_m = hc_write_coefs(got, L, rr, hc, mixn[L], L in hc_ple)
+                        hc_chk["attn"].append(chk_a)
+                        hc_chk["mlp"].append(chk_m)
+                        if L in hc_ple:                  # n-gram の埋め込みが注意の前に足す量(流れの平均)。層の確かめで引く
+                            pl = sum(got[f"{n}-{L}"].reshape(-1, hc, n_embd_)[rr].astype(np.float64).mean(axis=1)
+                                     for n in ("ple_gated_value", "ple_conv_out"))
+                            per[side]["pl"][L].append(pl.mean(axis=0).astype(np.float32))
 
                     def wmean(x, c):
                         x = x[rr].astype(np.float64)
@@ -330,6 +346,13 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                 if L in ffnn and per["A"]["fo"][L]:
                     real = stack("A", "fo", L).mean(axis=0)
                     chk_mlp[L] = float(np.linalg.norm(va - real) / max(np.linalg.norm(real), 1e-12))
+        elif hc and L in ffnn and per["A"]["fo"][L]:
+            # 残差が複数本の流れのモデルは全層 MoE で、ニューロンの活性からは組み立てられない。捕まえた MLP の出力(流れの平均への増分
+            # c·ffn_out)を、そのまま層の MLP の更新にする(層ごとの表と、下の層の確かめに使う。MLP の部品の候補にはならない)
+            mA, mA0, mA1 = means("A", "fo", L)
+            mB, mB0, mB1 = means("B", "fo", L)
+            upd["mlp_a"][L], upd["mlp_b"][L], upd["mlp_diff"][L] = mA, mB, mA - mB
+            upd["mlp_diff_h0"][L], upd["mlp_diff_h1"][L] = mA0 - mB0, mA1 - mB1
     for x in ("a", "b", "diff", "diff_h0", "diff_h1"):
         upd[f"layer_{x}"] = upd[f"attn_{x}"] + upd[f"linear_{x}"] + upd[f"mlp_{x}"]
     # 層の更新のベクトル(部品から組み立てたもの)と、捕まえた残差の差 l_out-L − l_out-(L−1) の A 側の平均の差。2 本の流れの層で
@@ -338,6 +361,8 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     for L in exec_layers[1:]:
         if per["A"]["lo"][L] and per["A"]["lo"][L - 1] and len(per["A"]["lo"][L]) == len(per["A"]["lo"][L - 1]):
             real = (np.stack(per["A"]["lo"][L]).astype(np.float64) - np.stack(per["A"]["lo"][L - 1]).astype(np.float64)).mean(axis=0)
+            if per["A"]["pl"].get(L):                 # 注意と MLP のほかに、n-gram の埋め込みが足した分
+                real = real - np.stack(per["A"]["pl"][L]).astype(np.float64).mean(axis=0)
             chk_layer[L] = float(np.linalg.norm(upd["layer_a"][L] - real) / max(np.linalg.norm(real), 1e-12))
     # 層ごとの直接の書き込み(注意全体・MLP 全体を s=1 で射影したときに選ぶ層で縮む A−B の差。層の更新のベクトルから。部品の種類の
     # 指定に関係なく出す。重みを 2 回使うモデルで両方の回に当てるときは、同じ重みの 2 回分を、部品の番号の段の方向で足す)
@@ -526,12 +551,60 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                **({"loop_direction": loop_direction} if shared else {}),
                "totals": {k: v for k, v in totals.items()},
                "totals_share": {k: (v / gap if abs(gap) > 1e-12 else None) for k, v in totals.items()},
+               **({"hc": {"streams": hc, "ngram_layers": sorted(hc_ple),
+                          **{f"{k}_{nm}": float(fn([x[q] for x in hc_chk[nm]])) for nm in ("attn", "mlp")
+                             for k, q, fn in (("fit_rel_max", 0, np.nanmax), ("cos_min", 1, np.nanmin))}}}
+                  if hc else {}),                # 流れごとの倍率の読み方の確かめ(fit ≈ 0、cos ≈ 1 のはず。hc_write_coefs)
                "check": {"attn_rel_max": float(np.nanmax(chk_attn)) if np.isfinite(chk_attn).any() else None,
                          "mlp_rel_max": float(np.nanmax(chk_mlp)) if np.isfinite(chk_mlp).any() else None,
                          "layer_rel_median": float(np.nanmedian(chk_layer)) if np.isfinite(chk_layer).any() else None,
                          "layer_rel_max": float(np.nanmax(chk_layer)) if np.isfinite(chk_layer).any() else None},
                "rows": rows, "seconds": time.perf_counter() - t0}
     return summary, arrays
+
+
+def hc_write_coefs(got: dict, L: int, rr, hc: int, attn_name: str, ple: bool = False):
+    """残差が hc 本の流れ(hyper-connections、qwen4exp)の層 L で、副層の出力 y が流れの平均の残差に足される倍率。
+
+    流れ s の残差は、注意のあと R_s + w^a_s·y_attn、MLP のあと + w^m_s·y_mlp になる(w = 2·sigmoid(…) は入力で決まる、トークンと
+    流れごとの数。どの流れにも同じ向き y が足され、流れどうしは混ざらない)。gne が残差として読む流れの平均への増分は c·y、
+    c = 流れの平均の w。w は、流れを並べた残差の差を y に射影して読む(グラフの w は、ほかの値とまとめた行列の一部で、取り出せない)。
+      w^a_s = ⟨hc_combine_s − 前の残差_s, y_attn⟩ / ‖y_attn‖²      w^m_s = ⟨hc_streams_s − hc_combine_s, y_mlp⟩ / ‖y_mlp‖²
+    前の残差は、前の層の hc_streams(層 0 は hc_init)。n-gram の埋め込みを足す層(ple)は、注意の前に足される 2 つの項も加える。
+    戻り値 (c_attn, c_mlp, 確かめ_attn, 確かめ_mlp): c は rr の行ごと(len(rr),)。確かめは (fit, cos) の組で、読み方が合っていれば
+    fit ≈ 0、cos ≈ 1。fit = ‖差_s − w_s·y‖ / ‖y‖ の最大(足された量のうち、y の定数倍で説明できない分)。cos = 差と y の |cos| の
+    最小で、倍率が 0.01 より大きい流れだけで数える(倍率がほぼ 0 の流れは、差そのものが丸めの誤差なので、向きに意味がない。
+    実物の Qwen4-35B-A3B では、注意の倍率が 0 に張り付く流れがある)。"""
+    def streams(name):
+        a = got.get(name)
+        if a is None:
+            raise GneError("ARCH_UNSUPPORTED", f"{name} が捕捉できません(流れごとの書き込みの倍率を読めません)")
+        return a.reshape(-1, hc, a.shape[-1])[rr].astype(np.float64)
+
+    def rows(name):
+        a = got.get(name)
+        if a is None:
+            raise GneError("ARCH_UNSUPPORTED", f"{name} が捕捉できません(流れごとの書き込みの倍率を読めません)")
+        return a[rr].astype(np.float64)
+
+    def coef(delta, y):
+        yy = np.einsum("tn,tn->t", y, y)
+        dot = np.einsum("tsn,tn->ts", delta, y)
+        ok = yy > 0
+        wgt = np.where(ok[:, None], dot / np.maximum(yy, 1e-300)[:, None], 1.0)          # 出力が 0 の行は、足しても足さなくても同じ
+        nn = np.linalg.norm(delta, axis=2) * np.sqrt(yy)[:, None]
+        fit = np.linalg.norm(delta - wgt[:, :, None] * y[:, None, :], axis=2) / np.sqrt(np.maximum(yy, 1e-300))[:, None]
+        big = ok[:, None] & (np.abs(wgt) > 0.01)
+        cos = np.abs(dot[big] / np.maximum(nn[big], 1e-300))
+        return wgt.mean(axis=1), (float(fit[ok].max()) if ok.any() else float("nan"), float(cos.min()) if cos.size else float("nan"))
+
+    prev = streams("hc_init" if L == 0 else f"hc_streams-{L - 1}")
+    if ple:
+        prev = prev + streams(f"ple_gated_value-{L}") + streams(f"ple_conv_out-{L}")
+    mid = streams(f"hc_combine-{L}")
+    ca, cos_a = coef(mid - prev, rows(attn_name))
+    cm, cos_m = coef(streams(f"hc_streams-{L}") - mid, rows(f"ffn_out-{L}"))
+    return ca, cm, cos_a, cos_m
 
 
 def mhc_set(plan, L: int) -> set:
@@ -643,6 +716,7 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
     表とは別に、倍率を上げる前の組(採った部品を全部 s=1)を s1 に入れる。strength は s=1 の組が目標に届かないときの強さの
     決め方: per_unit(既定。部品ごとに、残りやすい質問 hard 個での効率に比例して上げる、_tune)/ uniform(全部を同じ倍率、_raise。
     v0.8.0〜0.8.2)。"""
+    from .causal import a_values, question_values
     from .direction import drift
     if strength not in STRENGTHS:
         raise GneError("BAD_ARGS", f"strength は {' / '.join(STRENGTHS)} です({strength!r})")
@@ -745,6 +819,7 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
                 "units": [p.spec() for p in heads], "s_max": max(ss), "s_median": float(np.median(ss)), "s_min": min(ss),
                 "alpha": alpha,
                 "hard_mean": float(va.mean()), "remain": int((va > thr).sum()), "a_max": float(va.max()),
+                "a_values": a_values(va),
                 "a_mean": float(va.mean()), "b_mean": bm, "b_side_delta": pt["b_delta"], "b_toward": pt["b_toward"],
                 "effect": pt["effect"], "feasible": pt["feasible"],
                 "closed": (base_a - float(va.mean())) / (base_a - target) if abs(base_a - target) > 1e-9 else None,
@@ -818,7 +893,7 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
            "max_examples": max_examples, "drift_max": drift_max, "b_move_max": b_move_max, "target": float(target),
            "positions": st.scorer.positions, "subset": st.scorer.subset, "direction_layer": direction_layer,
            "method": "unit1", "strength": strength, "hard": int(hard), "s_max": s_max, "remain_threshold": thr,
-           "n_a": len(a_all), "n_b": len(st.b_idx),
+           "n_a": len(a_all), "n_b": len(st.b_idx), "questions": question_values(st.scorer, st.base["A"], S),
            "base_a_mean": base_a, "base_b_mean": float(st.base["B"][S].mean()), "gap": sc.gap,
            "base_by_layer": {str(L): {"A": float(st.base["A"][L].mean()), "B": float(b_base[L].mean())} for L in st.score_layers},
            "loop_exit": loop_exit(session, st.score_layers),

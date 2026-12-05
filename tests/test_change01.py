@@ -139,8 +139,9 @@ def test_openai_api(session):
     from gne.ui.server import create_app
     c = TestClient(create_app(session, warm=False, openai=True))
     assert c.get("/v1/models").json()["data"][0]["id"] == session.meta.model_id
+    # 思考なしを明示: session.generate(思考なしで描く)と同じ返事になるかを見る(このモデルのテンプレートは既定で思考する)
     body = {"model": "x", "messages": [{"role": "user", "content": [{"type": "text", "text": "Who are you?"}]}],
-            "max_tokens": 12, "gne": {"units": ["14:100:+1.0"], "when": "gen"}}
+            "max_tokens": 12, "gne": {"units": ["14:100:+1.0"], "when": "gen"}, "chat_template_kwargs": {"enable_thinking": False}}
     r = c.post("/v1/chat/completions", json=body).json()
     ch = r["choices"][0]
     assert ch["message"]["role"] == "assistant" and ch["finish_reason"] in ("stop", "length")
@@ -373,7 +374,8 @@ def test_eval_end_to_end(session, tmp_path):
     from gne.schemas import COMMAND_SCHEMAS
     suite = _mini_suite(tmp_path)
     r = session.recipe(units=["14:100:+1.5"], name="e2e")
-    d = session.eval(r, doses=[1.0, 0.5], suite=suite)
+    # 思考なしを明示: 倍率ごとの行・when=gen・judge など思考なしの評価の仕組みを見る(思考ありは tests/test_thinking.py と Inkling 2 の扱い)
+    d = session.eval(r, doses=[1.0, 0.5], suite=suite, thinking=False)
     assert d["doses"] == [0.0, 0.5, 1.0] and [x["dose"] for x in d["rows"]] == [0.0, 0.5, 1.0]        # 0 は必ず入る
     b, top = d["rows"][0], d["rows"][-1]
     assert b["capability_drop_pt"] == 0 and b["ppl_worse_pct"] == 0 and b["persona"]["novelty"] == 0 and b["shippable"]
@@ -385,22 +387,22 @@ def test_eval_end_to_end(session, tmp_path):
     assert lst[0]["name"] == "e2e" and lst[0]["units"] == ["14:100:+1.5"] and 0.0 in lst[0]["shippable"]
     COMMAND_SCHEMAS["eval"].model_validate({**session.envelope("eval"), **d})
     # 同じ条件なら同じ数(greedy・同じバッチの組み方)
-    again = session.eval(r, doses=[0], suite=suite, name="e2e-again")
+    again = session.eval(r, doses=[0], suite=suite, name="e2e-again", thinking=False)
     assert again["rows"][0]["capability"] == b["capability"] and again["rows"][0]["ppl"] == b["ppl"]
     # when=gen は 1 本ずつ。名前に @gen が付く。gain のレシピも測れる
-    g = session.eval(session.recipe(units=["14:100:x4"], name="g"), doses=[1], suite=suite, when="gen")
+    g = session.eval(session.recipe(units=["14:100:x4"], name="g"), doses=[1], suite=suite, when="gen", thinking=False)
     assert g["name"] == "g@gen" and g["when"] == "gen" and g["rows"][1]["persona"]["novelty"] >= 0
     # 負の倍率でもベースラインは倍率 0 の行
-    n = session.eval(r, doses=[-0.5], suite=suite, name="neg")
+    n = session.eval(r, doses=[-0.5], suite=suite, name="neg", thinking=False)
     assert [x["dose"] for x in n["rows"]] == [-0.5, 0.0] and n["rows"][1]["capability_drop_pt"] == 0
     assert n["rows"][1]["persona"]["novelty"] == 0 and n["rows"][0]["persona"]["novelty"] > 0
     # judge(採点用の GGUF。ここでは同じモデル)
-    j = session.eval(r, doses=[1], suite=suite, judge_model=MODEL, judge_target="a pirate", name="judged")
+    j = session.eval(r, doses=[1], suite=suite, judge_model=MODEL, judge_target="a pirate", name="judged", thinking=False)
     assert j["judge"]["target"] == "a pirate" and all(len(x["judge_scores"]) == 4 for x in j["rows"])
     assert all(s_ is None or 1 <= s_ <= 5 for x in j["rows"] for s_ in x["judge_scores"])
     COMMAND_SCHEMAS["eval"].model_validate({**session.envelope("eval"), **j})
     with pytest.raises(GneError):
-        session.eval(r, suite=suite, judge_model="x.gguf")                                   # judge は 2 つそろえて
+        session.eval(r, suite=suite, judge_model="x.gguf", thinking=False)                                   # judge は 2 つそろえて
     with pytest.raises(GneError):
         session.eval_load("../x")
     # 調書(CHANGE-01 D): このニューロンを含む eval(新しい順)と、当てたことのある gain の倍率

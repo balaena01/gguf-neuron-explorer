@@ -553,7 +553,8 @@ def behave_step(session, specs: list[str], contrast: str, *, name: str, prompts=
 
     def one(tag, questions, system=None):
         asked = [_conv(system, q) for q in questions] if system is not None else list(questions)
-        r = session.behave(asked, recipes=recs, match=match or None, max_tokens=int(max_tokens), name=f"{name}_fish_{tag}")
+        r = session.behave(asked, recipes=recs, match=match or None, max_tokens=int(max_tokens), name=f"{name}_fish_{tag}",
+                           thinking=False)          # FiSH は思考なしで作って確かめる(作るときと同じ描き方。gne behave の既定には従わない)
         d = json.loads(Path(r["path"]).read_text(encoding="utf-8"))
         run = d["runs"][0]
         return {"counts": run["counts"], "path": r["path"],

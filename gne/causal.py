@@ -537,6 +537,46 @@ def _bisect(f: Callable[[float], float], target: float, hi: float, *, iters: int
     return res[0], res[1], True, n
 
 
+
+def question_values(scorer, base_a, S: int) -> dict:
+    """配分の結果に残す、A 側の質問ごとの材料: 対照集合の中の番号(scorer が間引いたあとの並び)と、何も当てないときの射影の値。
+    組ごとの値(表の行の a_values)と合わせて、どの質問が残ったかを出す(remaining_rows)。"""
+    base = np.asarray(base_a[S], dtype=np.float64)
+    idx = [int(i) for i in scorer.index_side["A"]]
+    return {"index": idx, "base": [round(float(v), 4) for v in base] if len(base) == len(idx) else None}
+
+
+def a_values(va) -> list[float]:
+    """表の行に残す、組を当てたあとの A 側の質問ごとの射影の値(質問の並びは question_values の index)。"""
+    return [round(float(v), 4) for v in np.asarray(va).ravel()]
+
+
+def remaining_rows(alloc: dict, row: str, prompts: list | None = None) -> dict:
+    """配分の結果(heads allocate / 一括の allocate)の表の 1 行について、A 側の質問ごとの値と、目標を超えて残ったかを返す。
+    row は "s1"(s=1 の組)か、行の部品の数の上限(n_heads)。prompts は対照集合の A 側の質問(渡せば質問の文を添える)。
+    並びは、当てたあとの値の大きい順。この版より前の結果には質問ごとの値が無い(NOT_FOUND)。"""
+    from .reverse import question_text
+    from .steer import GneError
+    key = str(row)
+    r = alloc.get("s1") if key == "s1" else next((x for x in alloc.get("table") or [] if str(x.get("n_heads")) == key), None)
+    if not isinstance(r, dict) or r.get("skipped"):
+        raise GneError("NOT_FOUND", f"表に行 {key} がありません")
+    vals, q = r.get("a_values"), alloc.get("questions") or {}
+    if not vals or not q.get("index"):
+        raise GneError("NOT_FOUND", "この結果には質問ごとの値が保存されていません",
+                       "この機能の入った版で、一括(または heads allocate)を流し直してください")
+    thr = alloc.get("remain_threshold")
+    thr = float(alloc.get("target") or 0.0) if thr is None else float(thr)
+    base = q.get("base") or [None] * len(vals)
+    rows = []
+    for j, (i, v) in enumerate(zip(q["index"], vals, strict=True)):
+        text = question_text(prompts[i]) if prompts is not None and 0 <= i < len(prompts) else None
+        rows.append({"n": i + 1, "text": text, "base": base[j], "value": v, "remains": bool(v > thr)})
+    rows.sort(key=lambda x: -x["value"])
+    return {"name": alloc.get("name"), "row": key, "units": r.get("units"), "threshold": thr, "score_layer": alloc.get("score_layer"),
+            "n": len(rows), "remain": sum(x["remains"] for x in rows), "rows": rows}
+
+
 def allocate(session, ds, cs, *, candidates, target: float, score_layer: int, hard_subset=None,
              n_heads=(6, 5, 4), proportional_to: str = "eta", from_zero: bool = True, b_side_max: float | None = None,
              base_units: list[ProjHead] | None = None, delta_s: float = 3.0, hard: int = 16, pool: int = 30,
@@ -720,6 +760,7 @@ def allocate(session, ds, cs, *, candidates, target: float, score_layer: int, ha
                       "units": [p.spec() for p in heads], "s_max": max(p.s for p in heads), "alpha": alpha,
                       "hard_mean": val, "reached": reached, "iterations": n_iter, "stop": stop, "capped": capped, "n_used": len(heads),
                       "remain": int((va > remain_threshold).sum()), "a_max": float(va.max()), "a_mean": float(va.mean()),
+                      "a_values": a_values(va),
                       "b_mean": float(got["B"]["values"][S].mean()),
                       "b_side_delta": float(got["B"]["values"][S].mean() - b_all0.mean()),
                       "b_drift_par": par, "b_drift_orth": orth, "recipe": str(rpath), "seconds": time.perf_counter() - t0,
@@ -768,6 +809,7 @@ def allocate(session, ds, cs, *, candidates, target: float, score_layer: int, ha
            "target": target, "positions": positions, "subset": subset, "direction_layer": direction_layer,
            "method": method, "proportional_to": proportional_to, "from_zero": from_zero, "delta_s": delta_s, "s_max": s_max,
            "remain_threshold": remain_threshold, "n_a": len(a_all), "n_b": len(st.b_idx),
+           "questions": question_values(st.scorer, st.base["A"], S),
            "base_a_mean": float(st.base["A"][S].mean()), "base_b_mean": float(st.base["B"][S].mean()),
            "base_by_layer": {str(L): {"A": float(st.base["A"][L].mean()), "B": float(b_base[L].mean())} for L in st.score_layers},
            "initial": init, "current": [p.spec() for p in cur], "hard": {"n": len(h_idx), **({k: v for k, v in hard_rep.items() if k != "idx"} if hard_rep else {})},

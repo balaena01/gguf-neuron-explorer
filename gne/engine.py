@@ -985,11 +985,16 @@ def render_template(template: str, messages: list[dict], *, enable_thinking: boo
         if thinking and head.rstrip().endswith(THINK_OPEN):
             head = head.rstrip()[:-len(THINK_OPEN)]
         return head + text
+    return template_env().from_string(template).render(
+        messages=messages, add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking,
+        bos_token=bos_token, eos_token=eos_token, **extra)
+
+
+def template_env() -> "jinja2.Environment":
+    """チャットテンプレートを描く jinja2 の環境(HF のテンプレートが使う tojson・raise_exception・strftime_now・generation)。"""
     env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
                                                       extensions=["jinja2.ext.loopcontrols", _GenerationTag])
     env.filters["tojson"] = _tojson
     env.globals["raise_exception"] = _raise_exception
     env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
-    return env.from_string(template).render(
-        messages=messages, add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking,
-        bos_token=bos_token, eos_token=eos_token, **extra)
+    return env
