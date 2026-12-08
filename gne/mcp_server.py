@@ -816,6 +816,58 @@ def build_server(model: str | Path, *, root: str | Path | None = None, ui_url: s
                           subset=subset, max_tokens=max_tokens, save=save)
 
     @srv.tool()
+    async def nw_map(contrast: str, layers: list[int] | str, name: str | None = None, rank: int = 256, subset: str = "even",
+                     max_tokens: int = 64, rise: float = 0.2, top_p: float = 0.3, keep_rest: float = 0.3, first_weight: float = 3.0,
+                     key_ridge: float = 0.1, map_ridge: float = 0.3, cap: list[float] | None = None, s: float = 16.0,
+                     neurons: dict | None = None, thinking: bool | None = None, prior_max_tokens: int | None = None) -> dict:
+        """FiSH+ の写像を作るジョブを投げる(job_status で結果。docs/fish-plus.md)。指示(対照集合の system_a)つきのモデル自身の返事を、
+        指示あり・なしで読み、返事の位置ごとに「層の MLP の入力 → 層の出口の残差の差(指示あり − なし)」を集めて、場面の鍵
+        (リッジ回帰)と、書くベクトルを作る写像(リッジ回帰 → 特異値分解で階数 rank まで)を解いて保存する。誤差逆伝播は使わない。
+        対照集合: system_a = 教える返事を作る指示、user_prompts = 質問(subset の側で作り、残りは確かめ用)、dont_touch = 書き込みたく
+        ない場面の質問の群(教える内容に出てくる語そのものについての質問も入れる)。値を持たせるのは決め手の位置(指示で、教える
+        トークンの確率が rise 以上上がるか、いちばん確からしいトークンが変わってその確率が top_p より大きい位置)だけ。
+        返す値: layers(層ごとの見込み。held_out = 確かめ用の質問の行での、ゲートが開いた割合と、階数ごとの cos(書くベクトルと
+        教える値の向きの一致)・background_size(背景に書く大きさ))と、ユニットの書き方 "L:map:nw:a1@名前"(階数を減らすなら !rR)。
+        層・階数・強さは自動では決めない。nw_map_check で当てて測って選ぶ。neurons は {層: [番号, …]}(階数 × 2 個。省くと
+        nw_neurons と同じ測り方で働きの小さい順)。当て方は nw のほかのユニットと同じ LoRA(nw_export。焼き込みは無い)。"""
+        try:
+            p = {"contrast": str(_contrast_path(session, contrast, None, None, None, None)), "layers": layers, "name": name, "rank": rank,
+                 "subset": subset, "max_tokens": max_tokens, "rise": rise, "top_p": top_p, "keep_rest": keep_rest,
+                 "first_weight": first_weight, "key_ridge": key_ridge, "map_ridge": map_ridge, "s": s, "thinking": thinking,
+                 "cap": None if cap is None else (float(cap[0]), float(cap[1])),
+                 "neurons": None if not neurons else {int(k): [int(v) for v in vs] for k, vs in neurons.items()},
+                 "prior_max_tokens": prior_max_tokens}
+            return jobs.start("nw_map", {k: v for k, v in p.items() if v is not None}).view()
+        except Exception as e:  # noqa: BLE001
+            return _err(e)
+
+    @srv.tool()
+    async def nw_map_check(contrast: str, units: list[str] | None = None, recipe: str | None = None, subset: str = "odd",
+                           max_tokens: int | None = None, replies: int = 4, reply_tokens: int = 64, thinking: bool | None = None,
+                           prior_max_tokens: int | None = None) -> dict:
+        """FiSH+ の写像のユニット("L:map:nw:aα@名前"、後ろに !rR で階数、!kauto で活性を小さく)を当てて測るジョブを投げる
+        (job_status で結果)。作成に使っていない質問(subset)で、taught_top1(決め手の位置で、指示なしのいちばん確からしいトークンが
+        教えるトークンになった割合。taught_top1_base は当てる前)、background_flip(dont_touch の返事で、いちばん確からしい次の
+        トークンが変わった位置の割合。groups に群ごと)、cos と scale_to_match(層の出口の残差の実際の変化と教える値の向きの一致と、
+        教える値に合わせる倍率)、replies(当てた返事・当てる前の返事・教える返事。読んで確かめる)を返す。
+        上書きしたニューロンの元の働きは無くなるので、階数が大きいと dont_touch の返事も少し変わる。"""
+        try:
+            if bool(recipe) == bool(units):
+                raise GneError("BAD_ARGS", "recipe(保存したレシピの名前)か units のどちらかを渡してください")
+            r = str(session.recipe_path(recipe)) if recipe else session.recipe(units=units)
+            p = {"recipe": r, "contrast": str(_contrast_path(session, contrast, None, None, None, None)), "subset": subset,
+                 "max_tokens": max_tokens, "replies": replies, "reply_tokens": reply_tokens, "thinking": thinking,
+                 "prior_max_tokens": prior_max_tokens}
+            return jobs.start("nw_map_check", {k: v for k, v in p.items() if v is not None}).view()
+        except Exception as e:  # noqa: BLE001
+            return _err(e)
+
+    @srv.tool()
+    async def nw_maps() -> dict:
+        """保存してある FiSH+ の写像の一覧(名前・層ごとの階数・作った対照集合)。"""
+        return await call(lambda: {"maps": session.nw_maps()})
+
+    @srv.tool()
     async def nw_verify(units: list[str] | None = None, recipe: str | None = None, texts: list[str] | None = None,
                         iv: str | list[str] | None = None, contrast: str | None = None, subset: str = "all",
                         n_prompts: int = 6, max_tokens: int = 48) -> dict:

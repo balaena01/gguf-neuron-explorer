@@ -535,6 +535,9 @@ def standard_kinds() -> dict[str, Callable[..., dict]]:
         "behave": _behave,                                                              # 振る舞いを数える(gne behave)
         "nw_neurons": lambda s, layers, **p: s.nw_neurons(_layers(layers), **p),         # 計算で作るニューロン: ふだんの働きの表
         "nw_check": lambda s, recipe, contrast, **p: s.nw_check(recipe, contrast, **p),  # 計算で作るニューロン: 位置ごとの鍵の反応と足した量
+        # FiSH+: 写像を作る / 当てて測る
+        "nw_map": lambda s, contrast, layers, **p: s.nw_map_build(contrast, layers=_layers(layers), progress=s.progress, **p),
+        "nw_map_check": lambda s, recipe, contrast, **p: s.nw_map_check(recipe, contrast, progress=s.progress, **p),
         "fish_direction": _fish_direction,                                              # FiSH(Web UI): 方向
         "fish_keys": _fish_keys,                                                        # FiSH: 鍵をまとめて作る
         "fish_verify": _fish_verify,                                                    # FiSH: 式どおりか

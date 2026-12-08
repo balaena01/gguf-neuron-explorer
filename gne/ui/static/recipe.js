@@ -35,7 +35,11 @@ export const isKeyed = (u) => u.mode === "keyed";                // 鍵つきの
 // 強さを変えても保存しても、これらはそのまま残す(読み込み → 書き方で同じ文字に戻る)
 export const isNw = (u) => u.mode === "nw";
 const REMOVE_TAG = { part: "!rm", excess: "!rmbase" };
+export const isNwMap = (u) => u.mode === "nw" && u.kind === "map";      // FiSH+: 写像のユニット(L:map:nw:aα@名前)
 export function nwSpec(u, s = 1) {
+  if (isNwMap(u)) {
+    return `${u.layer}:map:nw:a${+scaleUnit(u, s).alpha.toFixed(4)}@${u.direction}${u.rank ? `!r${+u.rank}` : ""}${u.kscale ? `!k${u.kscale}` : ""}`;
+  }
   return `${u.layer}:N${u.neuron}${u.pair !== null && u.pair !== undefined ? `+N${u.pair}` : ""}:nw:a${+scaleUnit(u, s).alpha.toFixed(4)}`
     + `${u.direction ? `@${u.direction}` : ""}${u.key ? `#${u.key}${u.key2 ? `&${u.key2}` : ""}` : ""}`
     + `${u.s !== null && u.s !== undefined ? `!s${+u.s}` : ""}${u.cap ? `!cap${u.cap}` : ""}`
@@ -45,7 +49,15 @@ export function nwSpec(u, s = 1) {
 const NW_RE = new RegExp("^(\\d+):N(\\d+)(?:\\+N(\\d+))?:nw:a([+-]?[\\d.]+(?:e[+-]?\\d+)?)(?:@(-?[\\w.][\\w.\\-]*))?"
   + "(?:#([\\w.][\\w.\\-]*(?:~\\d+)?)(?:&([\\w.][\\w.\\-]*(?:~\\d+)?))?)?"
   + "(?:!s([\\d.]+))?(?:!cap([\\d.]+-[\\d.]+))?(?:!k(auto|[\\d.]+))?(?:!(rmbase|rm))?(?:!take([\\w.][\\w.\\-]*))?$", "i");
+const NW_MAP_RE = /^(\d+):map:nw:a([+-]?[\d.]+(?:e[+-]?\d+)?)@(-?[\w.][\w.\-]*)(?:!r(\d+))?(?:!k(auto|[\d.]+))?$/i;
 export function parseNw(spec) {
+  const mm = String(spec).trim().match(NW_MAP_RE);
+  if (mm) {
+    let dir = mm[3], alpha = +mm[2];
+    while (dir.startsWith("-")) { dir = dir.slice(1); alpha = -alpha; }
+    return nwRowOf({ layer: +mm[1], kind: "map", alpha, direction: dir, rank: mm[4] === undefined ? null : +mm[4],
+                     kscale: mm[5] ? mm[5].toLowerCase() : null });
+  }
   const m = String(spec).trim().match(NW_RE);
   if (!m) return null;
   let dir = m[5] || null, alpha = +m[4];
@@ -56,7 +68,11 @@ export function parseNw(spec) {
            take: m[12] || null };
 }
 // レシピの行の形にそろえる(サーバの一覧・FiSH の行・書き方を読んだ行のどれからでも。無い項目は null)
-const nwRowOf = (u) => ({ layer: +u.layer, neuron: +u.neuron, mode: "nw", alpha: +(u.alpha ?? u.k), direction: u.direction || null,
+const nwRowOf = (u) => (u.kind === "map"
+  ? { layer: +u.layer, kind: "map", neuron: null, mode: "nw", alpha: +(u.alpha ?? u.k), direction: u.direction || null, key: null, key2: null,
+      pair: null, s: null, cap: null, kscale: u.kscale ? String(u.kscale).toLowerCase() : null, remove: null, take: null, rank: u.rank ?? null }
+  : nwNeuronRowOf(u));
+const nwNeuronRowOf = (u) => ({ layer: +u.layer, neuron: +u.neuron, mode: "nw", alpha: +(u.alpha ?? u.k), direction: u.direction || null,
                           key: u.key || null, key2: u.key2 || null, pair: u.pair ?? null, s: u.s ?? null, cap: u.cap || null,
                           kscale: u.kscale ? String(u.kscale).toLowerCase() : null, remove: u.remove || null, take: u.take || null });
 export const isMoe = (u) => !isKeyed(u) && u.mode !== "proj" && (u.kind === "expert_neuron" || u.kind === "expert" || u.kind === "shared");
@@ -163,7 +179,8 @@ export function unitSpec(u, s = 1) {
 
 // /api/recipes・/api/recipe-unit の行(Recipe.to_dict の形)を、この欄で扱えるか(扱えない種類は外して数える)
 function rowOk(u) {
-  const nwOk = (x) => isNw(x) && x.neuron !== null && x.neuron !== undefined && Number.isFinite(+(x.alpha ?? x.k)) && (x.alpha ?? x.k) !== null;
+  const nwOk = (x) => isNw(x) && (isNwMap(x) ? !!x.direction : (x.neuron !== null && x.neuron !== undefined))
+    && Number.isFinite(+(x.alpha ?? x.k)) && (x.alpha ?? x.k) !== null;
   const keyedOk = (x) => isKeyed(x) && KEYED_KINDS.includes(x.kind) && Number.isFinite(+(x.alpha ?? x.k)) && (x.alpha ?? x.k) !== null
     && (x.kind !== "expert" || (x.expert !== null && x.expert !== undefined));
   const moeOk = (x) => isMoe(x) && (x.kind === "shared" || (x.expert !== null && x.expert !== undefined))
@@ -198,7 +215,7 @@ function rowOf(u, dd = null, dk = null) {
 export function unitId(u, dd = null, dk = null) {
   const kind = isDir(u) ? "direction" : (u.kind || "neuron"), mode = isProj(u) ? "proj" : isKeyed(u) ? "keyed" : isNw(u) ? "nw" : (u.mode || (isHead(u) ? "gain" : "add"));
   const dir = isDir(u) ? u.direction : (mode === "proj" || mode === "keyed" || mode === "nw") ? (u.direction || dd || "") : "";
-  const key = (mode === "keyed" || mode === "nw") ? (u.key || dk || "") : "";
+  const key = (mode === "keyed" || (mode === "nw" && !isNwMap(u))) ? (u.key || dk || "") : "";      // FiSH+ の写像はキーを写像が持つ
   return [u.layer, kind, mode, u.head ?? "", u.neuron ?? "", u.expert ?? "", u.pair ?? "", dir, key, u.key2 ?? ""].join("|");
 }
 // 強さ 1 で足したユニットの知らせ(v0.10.1): why = noset(どの組にも入っていない)/ omitted(書き方で強さを省いた)
@@ -294,7 +311,8 @@ export class Recipe {
     const used = (u) => [u.neuron, u.pair].filter((x) => x !== null && x !== undefined).map(Number);
     for (const q of rows) {
       const mine = new Set(used(q));
-      this.units = this.units.filter((u) => !(isNw(u) && u.layer === +q.layer && used(u).some((j) => mine.has(j))));
+      this.units = this.units.filter((u) => !(isNw(u) && u.layer === +q.layer
+        && (isNwMap(q) ? isNwMap(u) && u.direction === q.direction : used(u).some((j) => mine.has(j)))));
       this.units.push(nwRowOf(q));
     }
     this._sort();
@@ -737,6 +755,17 @@ export class RecipePanel {
   // 取り除く形(!rm・!rmbase・!take<鍵>)は「取り除く」の印と、形と量の鍵の行を出す。量子化の倍率(!k4・!kauto)も同じ行に出す
   nwRow(u, i) {
     const a = +u.alpha;
+    if (isNwMap(u)) {
+      const ksm = u.kscale ? ` · k ${esc(String(u.kscale))}` : "";
+      return `
+      <tr data-i="${i}" class="rc-nw"><td class="id"><span class="mono">L${u.layer} map</span>
+        <span class="badge keyed" title="${t("FiSH+: 場面のキーが開いた位置でだけ、MLP の入力から写像で作ったベクトルを書く(LoRA)。写像は gne nw map で作る(docs/fish-plus.md)")}">FiSH+</span>
+        <button class="small quiet rm" data-rm="${i}" title="${t("外す")}">×</button>
+        <div class="rc-kx muted mono" title="${t("写像の名前と、使う階数(成分 1 本にニューロン 2 個)。層・階数・強さは gne nw map-check で当てて測って決める")}">@${esc(u.direction || "—")} · ${u.rank ? t("階数 {r}", { r: +u.rank }) : t("階数は写像の全部")}${ksm}</div>
+        <div class="sl"><span class="muted">−${KEYED.max}</span><input type="range" class="dose" data-i="${i}" min="${-KEYED.max}" max="${KEYED.max}" step="${KEYED.step}" value="${a}" style="background:${trackBG(a, KEYED.max)}"><span class="muted">+${KEYED.max}</span>
+          <span class="sg mono ${a >= 0 ? "plus" : "minus"}">${aLabel(a)}</span>
+          <input type="number" class="num" data-i="${i}" min="-100" max="100" step="${KEYED.step}" value="${+a.toFixed(3)}" title="${t("値を直接入れる")}"></div></td></tr>`;
+    }
     const what = `L${u.layer} N${u.neuron}${u.pair !== null && u.pair !== undefined ? `+N${u.pair}` : ""}`;
     const form = u.pair !== null && u.pair !== undefined ? t("上限つき(2 個を組)") : u.key2 ? t("キー 2 つ") : t("キー 1 つ");
     const removes = !!(u.take || u.remove);
@@ -829,6 +858,7 @@ export class RecipePanel {
       case "not_moe": return esc(t("L{L} は MoE の層ではないので、専門家の番号は使えません", { L: p.layer }));
       case "moe_neuron": return esc(t("L{L} は MoE の層です。専門家のニューロンは {L}:E<専門家>:N<番号> の形で書きます", { L: p.layer }));
       case "inkling_proj_only": return esc(t("Inkling 2 で当てられるのは方向成分の射影(L:Hh・L:attn・L:ffn・L:Ee:Nn の sS@方向)だけです"));
+      case "no_such_map": return esc(t("写像 {d} がありません(gne nw map で作った写像の名前)", { d: p.name }));
       case "no_such_direction": return esc(t("方向 {d} がありません(gne direction か CHiPS で作った方向の名前)", { d: p.name }));
       default: return `${esc(t("このモデルでは当てられないユニットです"))}${srv}`;
     }

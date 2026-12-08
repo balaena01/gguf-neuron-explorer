@@ -465,6 +465,8 @@ What we know comes mostly from one model and two examples (Qwen3.5-4B: a sentenc
 
 Method, formulas and limits are in [docs/fish.md](docs/fish.md).
 
+**FiSH+ (`gne nw map`, unit `L:map:nw:aα@NAME`).** FiSH writes one fixed direction where its key opens. FiSH+ writes a vector computed from the MLP input at that position by a linear map, so it can carry content that differs from position to position (for example a name the model should give for itself). It reads the model's own replies written under a system-prompt instruction, once with and once without the instruction, and solves a scene key and a low-rank map with ridge regression and SVD (no backpropagation). Each component of the map becomes one capped pair of neurons, and one scene gate opens and closes the whole map. `gne nw map` builds the map for the candidate layers and prints the expected fit on held-out questions; `gne nw map-check` applies a unit and measures it; layer, rank and strength are chosen by you from those numbers. It is applied as a LoRA like other `nw` units. With this implementation it has been measured on one small model only (Qwen3-0.6B); see [docs/fish-plus.md](docs/fish-plus.md) and, for the experiment it comes from, [the FiSH and FiSH+ write-up](https://github.com/balaena01/fish-steering/blob/main/paper/README.md) (Japanese).
+
 ### Field test: using a file the way it is really used
 
 `gne eval` is a fast check: it scales a recipe on one file and asks short questions. `gne fieldtest` asks whether a model file holds up in real use, and compares files with each other. It starts `llama-server` with thinking and sampling on, gives the model long tasks and tool-calling tasks, and reports how often answers hit the token limit, how often they fall into short or long loops, how often the answer stays empty because the reasoning never finished, whether the right tool is called with complete arguments, whether no tool is called when none is needed, and whether the model carries on after a tool result. Perplexity comes from reading the same reference texts in gne, so a merged file can be measured directly, which `gne eval` cannot do.
@@ -615,6 +617,7 @@ python -m pytest -q
 
 The documentation is in Japanese:
 - [docs/fish.md](docs/fish.md): FiSH (computed neurons, `nw`): the formulas, the workflow and the limits.
+- [docs/fish-plus.md](docs/fish-plus.md): FiSH+ (`gne nw map`): writing replies made under an instruction into neurons, with a scene gate and a low-rank map solved by ridge regression.
 - [docs/verification.md](docs/verification.md): what was checked against llama.cpp, and the findings.
 - [docs/measurements.md](docs/measurements.md): timings and throughput.
 - [docs/agent_playbook.md](docs/agent_playbook.md): how to read the results.

@@ -4317,7 +4317,8 @@ def nw_verify(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: O
                     n_prompts=n_prompts, max_tokens=max_tokens)
     lines = []
     for x in d["layers"]:
-        lines.append(f"L{x['layer']} N{','.join(map(str, x['neurons']))}: ゲートの誤差 {x['gate_err']:.2e}、入力の誤差 {x['up_err']:.2e}、活性の誤差 {x['act_err']:.1e}、"
+        ns = ",".join(map(str, x["neurons"][:8])) + (f",…({len(x['neurons'])} 個)" if len(x["neurons"]) > 8 else "")
+        lines.append(f"L{x['layer']} N{ns}: ゲートの誤差 {x['gate_err']:.2e}、入力の誤差 {x['up_err']:.2e}、活性の誤差 {x['act_err']:.1e}、"
                      f"ほかのニューロンの変化 {x['others_changed_max']:.1e}、出力の変化の相対誤差(中央値){x['out_rel_err_median']:.2e}、"
                      f"活性の最大 {x['act_max']:.3g}(ブロックの最大の中央値 {x['block_max_median']:.3g})、倍率 k "
                      + "・".join(f"{v:.3g}" for v in x["kscale"].values()) + f"  {'○' if x['ok'] else '×'}")
@@ -4545,10 +4546,117 @@ def nw_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: O
     lines = [f"{d['path']}({d['bytes'] / 1e6:.2f} MB、LoRA、名前の欄 {d['general_name']!r}"
              + ("、gne の記録と元のモデルの名前・識別子なし" if d.get("strip_meta") else "") + ")"]
     for x in d["nw"]:
+        if x["form"] == "map":                         # FiSH+ の写像: ニューロンは数だけ出す
+            lines.append(f"  L{x['layer']} 写像 {x['direction']}: 階数 {x['rank']}(ニューロン {len(x['neurons'])} 個)、s {x['s']:g}、"
+                         f"しきい値 {x['a']:g}-{x['b']:g}、α {x['alpha']:+g}")
+            continue
         lines.append(f"  L{x['layer']} N{','.join(map(str, x['neurons']))}: {x['form']}、s {x['s']:g}、α {x['alpha']:+g}、方向 {x['direction']}、鍵 {x['key']}"
                      + (f" & {x['key2']}" if x["key2"] else "") + f"、鍵が反応する位置で |α|‖d‖ = {x['norm']:.2f}")
     lines.append("llama.cpp では --lora <このファイル> で当てます(倍率 1)。")
     return d, "\n".join(lines), 0
+
+
+def _pct(v) -> str:
+    return "—" if v is None else f"{v * 100:.1f}%"
+
+
+def _num(v, fmt=".3f") -> str:
+    return "—" if v is None else format(v, fmt)
+
+
+@gne_command(nw_app, "map", "nw map")
+def nw_map(c: Common, holder: dict,
+           contrast: Path = typer.Option(..., "--contrast", help="対照集合(system_a = 教える返事を作る指示、user_prompts = 質問、dont_touch = 書き込みたくない場面の質問の群)"),
+           layers: str = typer.Option(..., "--layers", help="写像を作る層(例 12 か 8,12,16。層ごとに解いて、見込みの表を並べる)"),
+           name: Optional[str] = typer.Option(None, "--name", help="写像の名前(既定 <対照集合の name>_map)"),
+           rank: int = typer.Option(256, "--rank", help="保存する階数の上限(成分 1 つにニューロン 2 個。使う階数はユニットの !rR で減らせる)"),
+           subset: str = typer.Option("even", "--subset", help="作成に使う質問: even(既定。残りは見込みの表と map-check に使う)/ odd / all"),
+           max_tokens: int = typer.Option(64, "--max-tokens", help="教える返事・dont_touch の返事の長さ"),
+           rise: float = typer.Option(0.2, "--rise", help="決め手の位置: 指示で、教えるトークンの確率がこれ以上上がる位置"),
+           top_p: float = typer.Option(0.3, "--top-p", help="決め手の位置: 指示でいちばん確からしいトークンが変わり、その確率がこれより大きい位置"),
+           keep_rest: float = typer.Option(0.3, "--keep-rest", help="決め手でない教える位置のうち、値 0 の行として残す割合"),
+           first_weight: float = typer.Option(3.0, "--first-weight", help="返事ごとの、最初の決め手の位置の重み"),
+           key_ridge: float = typer.Option(0.1, "--key-ridge", help="場面の鍵・ほぼ 1 を返す鍵のリッジの強さ"),
+           map_ridge: float = typer.Option(0.3, "--map-ridge", help="写像のリッジの強さ"),
+           cap: str = typer.Option("0.4-0.8", "--cap", help="ゲートのしきい値 a-b(場面の鍵の出力が a でほぼ閉じ、b でほぼ開く)"),
+           s: float = typer.Option(16.0, "--s", help="ゲートの倍率"),
+           neurons: Optional[str] = typer.Option(None, "--neurons", help="上書きするニューロン(JSON。層 → 番号のリスト、階数 × 2 個)。省くと、gne nw neurons と同じ測り方で働きの小さい順に取る"),
+           thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="返事を思考あり / なしで作る(省くとモデルの既定)"),
+           prior_max_tokens: Optional[int] = typer.Option(None, "--prior-max-tokens", help=_PRIOR_MT)):
+    """FiSH+ の写像を作る(docs/fish-plus.md)。指示(system_a)つきのモデル自身の返事を、指示あり・なしで読み、返事の位置ごとに
+    「MLP の入力 → 層の出口の残差の差」を集めて、場面の鍵(リッジ回帰)と、書くベクトルを作る写像(リッジ回帰 → 特異値分解)を解く。
+    学習(誤差逆伝播)は使わない。結果は層ごとの見込みの表。使う層・階数・強さは、gne nw map-check で当てて測って決める。"""
+    import re as _re
+    m = _re.fullmatch(r"([\d.]+)-([\d.]+)", cap.strip())
+    if not m:
+        raise GneError("BAD_ARGS", f"--cap は a-b の形です(例 0.4-0.8。{cap!r})")
+    try:
+        nj = None if neurons is None else {int(k): v for k, v in json.loads(neurons).items()}
+    except (ValueError, AttributeError) as e:
+        raise GneError("BAD_ARGS", f"--neurons を JSON として読めません({e})", '例 --neurons \'{"12": [5, 9, 20, 31]}\'') from e
+    s_ = holder["session"] = c.session()
+    d = s_.nw_map_build(contrast, layers=parse_layers(layers), name=name, rank=rank, subset=subset, max_tokens=max_tokens, rise=rise,
+                        top_p=top_p, keep_rest=keep_rest, first_weight=first_weight, key_ridge=key_ridge, map_ridge=map_ridge,
+                        cap=(float(m.group(1)), float(m.group(2))), s=s, neurons=nj, thinking=thinking, seed=c.seed or 0,
+                        prior_max_tokens=prior_max_tokens, progress=s_.progress)
+    lines = [f"写像 {d['name']} → {d['path']}",
+             f"作成に使った質問 {d['questions_fit']}(確かめ用に残した質問 {d['questions_held_out']})、書き込みたくない場面の返事 {d['background_fit']}"
+             f"(確かめ用 {d['background_held_out']})、決め手の位置 {d['decisive']} / 返事の位置 {d['positions']}"
+             + (f"、読めなかった質問 {len(d['skipped'])}" if d["skipped"] else ""),
+             f"上書きするニューロン: {'渡された番号' if d['neurons_from'] == 'given' else '働きの小さい順'}"]
+    for row in d["layers"]:
+        st = row.get("held_out") or row["fit"]
+        which = "確かめ用の質問" if row.get("held_out") else "作成に使った質問(甘い値)"
+        lines.append(f"L{row['layer']}(階数 {row['rank']}、{which}での見込み): ゲートが開いた決め手の位置 {_pct(st['gate_open_decisive'])}、"
+                     f"開いた背景の位置 {_pct(st['gate_open_background'])}、ほぼ 1 を返す鍵 {_num(st['one_mean'])} ± {_num(st['one_sd'])}")
+        for r in st["ranks"]:
+            lines.append(f"    階数 {r['rank']:>4}(ニューロン {r['units']:>4}): 向きの一致 {_num(r.get('cos'))}、書く大きさ {_num(r.get('size'))}、"
+                         f"背景に書く大きさ {_num(r.get('background_size'), '.4f')}")
+        lines.append(f"    ユニット: {row['unit']}(階数を減らすなら後ろに !rR)")
+    lines += ["見込みは読んだ行からの計算です。gne nw map-check --unit … --contrast … で、当てて測ってください。"]
+    return d, "\n".join(lines), 0
+
+
+@gne_command(nw_app, "map-check", "nw map-check")
+def nw_map_check(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Optional[list[str]] = _UNIT,
+                 contrast: Path = typer.Option(..., "--contrast", help="写像を作った対照集合"),
+                 subset: str = typer.Option("odd", "--subset", help="測る質問: odd(既定。作成が even のとき、使っていない側)/ even / all"),
+                 max_tokens: Optional[int] = typer.Option(None, "--max-tokens", help="教える返事の長さ(既定は写像を作ったときの値)"),
+                 replies: int = typer.Option(4, "--replies", help="読んで確かめる返事の数(狙う場面と、dont_touch から)。0 で作らない"),
+                 reply_tokens: int = typer.Option(64, "--reply-tokens", help="読んで確かめる返事の長さ"),
+                 thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="返事を思考あり / なしで作る(省くとモデルの既定)"),
+                 prior_max_tokens: Optional[int] = typer.Option(None, "--prior-max-tokens", help=_PRIOR_MT)):
+    """FiSH+ の写像のユニットを当てて測る。作成に使っていない質問で、決め手の位置のいちばん確からしいトークンが教えるトークンになった
+    割合、dont_touch の返事でいちばん確からしいトークンが変わった割合、層の出口の残差の変化と教える値の向きの一致・倍率を出し、
+    当てた返事を数件並べる。"""
+    s = holder["session"] = c.session()
+    r = s.recipe(units=unit, path=recipe)
+    d = s.nw_map_check(r, contrast, subset=subset, max_tokens=max_tokens, replies=replies, reply_tokens=reply_tokens, thinking=thinking,
+                       prior_max_tokens=prior_max_tokens, progress=s.progress)
+    lines = [f"ユニット: {'、'.join(d['units'])}(測った質問 {d['questions']}、決め手の位置 {d['decisive']} / {d['positions']})",
+             f"決め手の位置で、いちばん確からしいトークンが教えるトークン: {_pct(d['taught_top1'])}(当てる前 {_pct(d['taught_top1_base'])})",
+             f"dont_touch の返事で、いちばん確からしいトークンが変わった位置: {_pct(d['background_flip'])}({d['background_positions']} 位置)"]
+    for g, x in d["groups"].items():
+        lines.append(f"    {g}: 質問 {x['questions']}、変わった位置 {_pct(x['flip_share'])}、残差の変化の大きさ {_num(x['change_size'], '.4f')}")
+    lines.append(f"層 {d['measured_layer']} の出口の残差の変化と教える値: 向きの一致 {_num(d['cos'])}、教える値に合わせる倍率 {_num(d['scale_to_match'])}")
+    for x in d["replies"]:
+        lines.append(f"[{x['group']}] {x['q'][:80]}")
+        lines.append(f"    当てた返事: {x['reply'][:200]!r}")
+        lines.append(f"    当てる前:   {x['base'][:200]!r}")
+        if "taught" in x:
+            lines.append(f"    教える返事: {x['taught'][:200]!r}")
+    lines += d["notes"]
+    return d, "\n".join(lines), 0
+
+
+@gne_command(nw_app, "maps", "nw maps")
+def nw_maps(c: Common, holder: dict):
+    """保存してある FiSH+ の写像の一覧。"""
+    s = holder["session"] = c.session()
+    rows = s.nw_maps()
+    lines = [f"{x['name']}: " + ("読めません(" + x["error"] + ")" if "error" in x else
+                                 "、".join(f"L{y['layer']} 階数 {y['rank']}" for y in x["layers"]) + f"、対照集合 {x['contrast']}") for x in rows]
+    return {"maps": rows}, "\n".join(lines) or "写像はありません(gne nw map で作ります)", 0
 
 
 @gne_command(heads_app, "geometry", "heads geometry")

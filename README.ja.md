@@ -471,6 +471,8 @@ UI では、「FiSH」の画面で、ここまでをブラウザだけで行え�
 
 手法・式・限界は [docs/fish.md](docs/fish.md) にあります。
 
+**FiSH+(`gne nw map`、ユニット `L:map:nw:aα@名前`)。** FiSH は、キーが開いた位置で、決まった 1 本の方向を書きます。FiSH+ は、書くベクトルを、その位置の MLP の入力から線形の写像で作るので、位置ごとに違う中身(たとえば、モデルが名乗る名前)を書けます。system プロンプトの指示を入れたモデル自身の応答を、指示あり・なしの両方で読ませ、場面のキーと低ランクの写像を、リッジ回帰と特異値分解で解きます(誤差逆伝播は使いません)。写像の成分 1 本が、上限つきの 2 個組のニューロン 1 組になり、場面のゲート 1 つが写像の全体を開け閉めします。`gne nw map` は、候補の層ごとに写像を作って、作成に使っていない質問での見込みを表にします。`gne nw map-check` は、ユニットを当てて測ります。層・階数・強さは、その数字を見て自分で選びます。ほかの `nw` のユニットと同じく LoRA で当てます。この実装で測ったのは、小さいモデル 1 つ(Qwen3-0.6B)だけです。使い方は [docs/fish-plus.md](docs/fish-plus.md)、元になった実験は [FiSH と FiSH+ の文章](https://github.com/balaena01/fish-steering/blob/main/paper/README.md) にあります。
+
 ### 実地テスト: 本番と同じ動かし方で確かめる
 
 `gne eval` は、1 つのファイルにレシピの倍率を掛けて短い問題を解かせる、速い確かめです。`gne fieldtest` は、モデルのファイルが実際の使い方で持ちこたえるかを確かめ、ファイルどうしを比べます。`llama-server` を立て、思考とサンプリングを有効にして、長い作業とツール呼び出しの課題を与えます。出す数字は、応答が上限で切れた割合、短い周期と長い周期のループの割合、思考が終わらずに本文が空のままだった割合、正しいツールを必要な引数で呼べたか、不要なときに呼ばなかったか、ツールの結果を返した後に続けられたか、です。perplexity は同じ参照テキストを gne で読ませて測るので、`gne eval` では測れないマージしたファイルも直接測れます。
@@ -635,6 +637,7 @@ python -m pytest -q
 ## 資料
 
 - [docs/fish.md](docs/fish.md): FiSH(計算で作るニューロン、`nw`)の式・手順・限界
+- [docs/fish-plus.md](docs/fish-plus.md): FiSH+(`gne nw map`)。指示つきの応答を、場面のゲートと、リッジ回帰で解いた低ランクの写像で、ニューロンに書く
 - [docs/verification.md](docs/verification.md): llama.cpp で確かめたことと、そこから分かったこと
 - [docs/measurements.md](docs/measurements.md): 速度の実測
 - [docs/agent_playbook.md](docs/agent_playbook.md): 結果の読み方

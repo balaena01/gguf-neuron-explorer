@@ -176,7 +176,7 @@ class StatsActOut(Envelope):
 class UnitModel(_Strict):
     layer: int
     neuron: int | None
-    kind: Literal["neuron", "random", "direction", "head", "expert_neuron", "expert", "shared", "ffn", "attn"]   # MoE は CHANGE-05、ffn・attn は CHANGE-07
+    kind: Literal["neuron", "random", "direction", "head", "expert_neuron", "expert", "shared", "ffn", "attn", "map"]   # map は FiSH+ の写像。 MoE は CHANGE-05、ffn・attn は CHANGE-07
     seed: int | None
     dose: float
     norm: float
@@ -201,6 +201,7 @@ class UnitModel(_Strict):
     kscale: str | None = None                 # nw: 入力の行を 1/k、出力の列を k 倍(数か auto。量子化の丸めへの対処)
     remove: str | None = None                 # nw: 成分を取り除く形(part / excess。上限つきの形だけ)
     take: str | None = None                   # nw: 取り除く量を当てる鍵(gne nw heads が作る。上限つきの形だけ)
+    rank: int | None = None                   # nw(kind map、FiSH+): 写像の使う階数(省くと全部)
 
 
 class RecipeModel(_Strict):
@@ -1614,5 +1615,5 @@ COMMAND_SCHEMAS: dict[str, type[Envelope]] = {
     "direction key-verify": DirectionKeyVerifyOut, "direction key-experts": DirectionKeyExpertsOut,
     "direction key-from-behave": DirectionKeyFromBehaveOut,
     "direction key-causal": DirectionKeyCausalOut, "direction key-causal-verify": DirectionKeyCausalVerifyOut,
-    "nw neurons": NwOut, "nw key": NwOut, "nw verify": NwOut, "nw check": NwOut, "nw try": NwOut, "nw pipeline": NwOut, "nw export": NwOut,
+    "nw neurons": NwOut, "nw key": NwOut, "nw verify": NwOut, "nw check": NwOut, "nw try": NwOut, "nw pipeline": NwOut, "nw export": NwOut, "nw map": NwOut, "nw map-check": NwOut, "nw maps": NwOut,
 }
