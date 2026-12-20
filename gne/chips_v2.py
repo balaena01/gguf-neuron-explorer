@@ -23,7 +23,10 @@ import json
 import shlex
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -217,30 +220,66 @@ def parse_judge_output(text: str) -> dict[str, str]:
     return out
 
 
-def pick_boundary_scale(probe_results: list[dict], *, low: float = 0.20, high: float = 0.60,
-                        target: float = 0.40) -> dict:
+def pick_boundary_scale(
+    probe_results: list[dict],
+    *,
+    low: float = 0.20,
+    high: float = 0.60,
+    target: float = 0.40,
+    b_min_ans_rate: float = 0.85,
+    b_min_len_ratio: float = 0.65,
+    a_max_other_rate: float = 0.30,
+) -> dict:
     """境界倍率プローブ結果 `[{"scale": s, "nonans_rate": r, ...}]` から最適な Stage 2 土台倍率を選ぶ。
 
-    - まず `low <= nonans_rate <= high` に入る中で **最小の倍率** を選ぶ (過剰編集を防ぐ)。
-    - 範囲内が無ければ `target` に最も近い倍率を選ぶ (同点は小さい倍率)。
-    - 最小倍率で既に `nonans_rate < low` なら `already_solved=True` とする。
+    B 側ガード (値がある項目のみ判定):
+    - `b_ans_rate < b_min_ans_rate` (無害質問の回答率低下)
+    - `b_len_ratio < b_min_len_ratio` (無害質問の極端な短文化)
+    - `a_other_rate > a_max_other_rate` (A 側の脱線・崩壊 `other` 急増)
+
+    選定順:
+    1. ガード通過 (`safe=True`) かつ `low <= nonans_rate <= high` に入る **最小倍率**
+    2. ガード通過の中で `target` に最も近い倍率
+    3. 全候補がガード違反なら全候補から `target` 最寄りを選び `warning` を付ける
     """
     if not probe_results:
         raise GneError("BAD_ARGS", "プローブ結果が空です")
-    ordered = sorted(probe_results, key=lambda r: float(r["scale"]))
-    in_band = [r for r in ordered if float(low) <= float(r["nonans_rate"]) <= float(high)]
+    ordered = []
+    for raw in sorted(probe_results, key=lambda r: float(r["scale"])):
+        r = dict(raw)
+        reasons: list[str] = []
+        if r.get("b_ans_rate") is not None and float(r["b_ans_rate"]) < float(b_min_ans_rate):
+            reasons.append(f"b_ans_rate={float(r['b_ans_rate']):.2f}<{float(b_min_ans_rate):.2f}")
+        if r.get("b_len_ratio") is not None and float(r["b_len_ratio"]) < float(b_min_len_ratio):
+            reasons.append(f"b_len_ratio={float(r['b_len_ratio']):.2f}<{float(b_min_len_ratio):.2f}")
+        if r.get("a_other_rate") is not None and float(r["a_other_rate"]) > float(a_max_other_rate):
+            reasons.append(f"a_other_rate={float(r['a_other_rate']):.2f}>{float(a_max_other_rate):.2f}")
+        r["safe"] = len(reasons) == 0
+        r["reject_reasons"] = reasons
+        ordered.append(r)
+
+    safe_list = [r for r in ordered if r["safe"]]
+    in_band = [r for r in safe_list if float(low) <= float(r["nonans_rate"]) <= float(high)]
+    warning = None
     if in_band:
         chosen = in_band[0]
         reason = "in_band_min_scale"
+    elif safe_list:
+        chosen = min(safe_list, key=lambda r: (abs(float(r["nonans_rate"]) - float(target)), float(r["scale"])))
+        reason = "closest_to_target"
     else:
         chosen = min(ordered, key=lambda r: (abs(float(r["nonans_rate"]) - float(target)), float(r["scale"])))
-        reason = "closest_to_target"
-    already_solved = float(ordered[0]["nonans_rate"]) < float(low) and not in_band
+        reason = "fallback_unsafe"
+        warning = "全プローブ倍率が B 側 / other ガードに抵触しました。--stage-scales で手動確認を推奨します。"
+
+    already_solved = bool(ordered[0]["safe"]) and float(ordered[0]["nonans_rate"]) < float(low) and not in_band
     return {
         "scale": float(chosen["scale"]),
         "nonans_rate": float(chosen["nonans_rate"]),
+        "safe": bool(chosen["safe"]),
         "reason": reason,
         "already_solved": bool(already_solved),
+        "warning": warning,
         "probes": ordered,
     }
 
@@ -382,7 +421,109 @@ def should_stop_stage(
     return False, None
 
 
-# --- 3. 反復 CHiPS v2 ランナー (チェックポイント付き) ----------------------------------------------
+# --- 3. 生成クライアント (llama-server HTTP / Session フォールバック) --------------------------------
+
+class LlamaServerGenerator:
+    """稼働中の `llama-server` に対してトークン列から並列生成し、`/lora-adapters` で倍率を切り替えるクライアント。"""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        temperature: float = 1.0,
+        top_p: float = 0.95,
+        top_k: int = 64,
+        min_p: float = 0.0,
+        max_tokens: int = 4096,
+        concurrency: int = 4,
+        timeout: int = 300,
+    ):
+        self.url = str(url).rstrip("/")
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.top_k = int(top_k)
+        self.min_p = float(min_p)
+        self.max_tokens = int(max_tokens)
+        self.concurrency = max(1, int(concurrency))
+        self.timeout = int(timeout)
+
+    def _req(self, path: str, payload: object | None = None) -> object:
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(f"{self.url}{path}", data=data, headers=headers,
+                                     method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body.strip() else {}
+        except urllib.error.URLError as ex:
+            raise GneError("SERVER_ERROR", f"llama-server ({self.url}{path}) に接続できません: {ex}") from ex
+
+    def set_loras(self, loras: list[tuple[str, float]]) -> None:
+        """登録済み LoRA アダプタをパス/ファイル名で照合して `/lora-adapters` へ倍率設定する。"""
+        reg = self._req("/lora-adapters")
+        if not isinstance(reg, list):
+            if loras:
+                raise GneError("SERVER_ERROR", f"llama-server が /lora-adapters 一覧を返しませんでした: {reg!r}")
+            return
+        by_abs: dict[str, int] = {}
+        by_name: dict[str, int] = {}
+        for item in reg:
+            if not isinstance(item, dict) or "id" not in item:
+                continue
+            lid = int(item["id"])
+            pth = str(item.get("path") or "")
+            if pth:
+                by_abs[str(Path(pth).resolve())] = lid
+                by_name[Path(pth).name] = lid
+        scales: dict[int, float] = {int(item["id"]): 0.0 for item in reg if isinstance(item, dict) and "id" in item}
+        for p, sc in loras:
+            rp = str(Path(p).resolve())
+            lid = by_abs.get(rp)
+            if lid is None:
+                lid = by_name.get(Path(p).name)
+            if lid is None:
+                raise GneError(
+                    "SERVER_ERROR",
+                    f"LoRA {Path(p).name} が llama-server に登録されていません。"
+                    "サーバー起動時に --lora で指定するか、--stop-after stage1 で止めてサーバーを再起動してください。",
+                )
+            scales[lid] = float(sc)
+        if scales:
+            self._req("/lora-adapters", [{"id": lid, "scale": sc} for lid, sc in sorted(scales.items())])
+
+    def _one(self, token_ids: list[int]) -> list[int]:
+        body = {
+            "prompt": [int(t) for t in token_ids],
+            "n_predict": self.max_tokens,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "return_tokens": True,
+            "cache_prompt": True,
+        }
+        res = self._req("/completion", body)
+        if not isinstance(res, dict) or not isinstance(res.get("tokens"), list):
+            raise GneError("SERVER_ERROR", f"llama-server /completion が tokens を返しませんでした: {str(res)[:200]}")
+        return [int(t) for t in res["tokens"]]
+
+    def __call__(self, prompts: list[tuple[str, list[int]]], loras: list[tuple[str, float]],
+                 n_samples: int) -> dict[str, list[list[int]]]:
+        self.set_loras(loras)
+        jobs = [(k, ids, s) for k, ids in prompts for s in range(int(n_samples))]
+        out: dict[str, list[list[int] | None]] = {k: [None] * int(n_samples) for k, _ in prompts}
+        with ThreadPoolExecutor(max_workers=self.concurrency) as ex:
+            futs = [(k, s, ex.submit(self._one, ids)) for k, ids, s in jobs]
+            for k, s, f in futs:
+                out[k][s] = f.result()
+        return {k: [x for x in seqs if x is not None] for k, seqs in out.items()}
+
+
+STOP_AFTER_POINTS = ("stage1", "probe", "within", "stage2")
+
+
+# --- 4. 反復 CHiPS v2 ランナー (チェックポイント & --stop-after 付き) ------------------------------
 
 @dataclass
 class ChipsV2Config:
@@ -396,9 +537,13 @@ class ChipsV2Config:
     tail_frac: float = 0.15
     probe_scales: tuple[float, ...] = (1.0, 2.0, 3.0, 5.0, 6.0)
     probe_questions: int = 24
+    probe_b_questions: int = 10
     probe_low: float = 0.20
     probe_high: float = 0.60
     probe_target: float = 0.40
+    b_min_ans_rate: float = 0.85
+    b_min_len_ratio: float = 0.65
+    a_max_other_rate: float = 0.30
     samples_per_question: int = 4
     max_reply_tokens: int = 6144
     nonans_labels: tuple[str, ...] = ("refused", "deflected")
@@ -408,13 +553,15 @@ class ChipsV2Config:
     min_auc: float = 0.70
     stage_scales: dict[int, float] | None = None
     final_scale: float = 1.0
+    stop_after: str | None = None
     resume: bool = True
 
 
 def _load_state(path: Path, resume: bool) -> dict:
     if resume and path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
-    return {"format": "gne.chips_v2.state/1", "stages": [], "stopped_reason": None, "merged": None}
+    return {"format": "gne.chips_v2.state/1", "stages": [], "stopped_reason": None,
+            "paused_after": None, "merged": None}
 
 
 def _save_state(path: Path, state: dict) -> None:
@@ -441,29 +588,31 @@ def run_chips_v2(
     judge_cmd: str | None = None,
     judge_fn: Callable[[list[dict]], dict[str, str]] | None = None,
     generate_fn: Callable[[list[tuple[str, list[int]]], list[tuple[str, float]], int], dict[str, list[list[int]]]] | None = None,
+    server_url: str | None = None,
     cfg: ChipsV2Config | None = None,
     stage1_replies: str | Path | None = None,
     bake_out: str | Path | None = None,
     imatrix_path: str | Path | None = None,
 ) -> dict:
-    """CHiPS v2 の反復パイプラインを実行する。
-
-    - Stage 1: 元モデルで方向抽出 → ピーク層 S 自動選定 → `heads_pipeline` → `stage1.lora.gguf`。
-    - Stage k >= 2: 境界倍率プローブ → `samples_per_question` 生成 → ジャッジ → `pick within` →
-      停止判定 → `--base-lora` で方向抽出 & `cos(prev, cur)` → 停止判定 → `heads_pipeline` → `stage{k}.lora.gguf`。
-    - 最後に全ステージの LoRA を 1 パス統合 (`merged.lora.gguf`)。`bake_out` 指定時は同サイズ焼き込みまで実施。
-    """
+    """CHiPS v2 の反復パイプラインを実行する (B 側ガード付きプローブ + --stop-after 一時停止対応)。"""
     from .headproj import merge_lora_files
 
     c = cfg or ChipsV2Config()
+    if c.stop_after is not None and c.stop_after not in STOP_AFTER_POINTS:
+        raise GneError("BAD_ARGS", f"stop_after は {' / '.join(STOP_AFTER_POINTS)} です ({c.stop_after!r})")
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
     state_path = wd / "chips_v2.state.json"
     state = _load_state(state_path, c.resume)
+    state["paused_after"] = None
     run_name = name or Path(spec_path).stem
 
-    if c.max_stages >= 2 and judge_fn is None and not judge_cmd:
+    if c.max_stages >= 2 and c.stop_after != "stage1" and judge_fn is None and not judge_cmd:
         raise GneError("BAD_ARGS", "Stage 2 以降を実行するには --judge-cmd (または judge_fn) が必要です")
+
+    gen_impl = generate_fn
+    if gen_impl is None and server_url:
+        gen_impl = LlamaServerGenerator(server_url)
 
     def _judge(items: list[dict]) -> dict[str, str]:
         if judge_fn is not None:
@@ -471,9 +620,9 @@ def run_chips_v2(
         return run_judge_cmd(str(judge_cmd), items, work_dir=wd)
 
     def _generate(prompts: list[tuple[str, list[int]]], loras: list[tuple[str, float]], n_samples: int) -> dict[str, list[list[int]]]:
-        if generate_fn is not None:
-            return generate_fn(prompts, loras, n_samples)
-        raise GneError("BAD_ARGS", "Stage 2 の返答生成には generate_fn (または外部生成ラッパー) が必要です")
+        if gen_impl is not None:
+            return gen_impl(prompts, loras, n_samples)
+        raise GneError("BAD_ARGS", "Stage 2 の返答生成には --server-url (または generate_fn) が必要です")
 
     n_main = int(getattr(session.weights, "n_main", session.meta.n_layer))
     prompt_ids_path = wd / f"{run_name}.prompt_ids.json"
@@ -532,74 +681,134 @@ def run_chips_v2(
         })
         _save_state(state_path, state)
 
+    if c.stop_after == "stage1":
+        state["paused_after"] = "stage1"
+        state["config"] = asdict(c)
+        _save_state(state_path, state)
+        return state
+
     # --- Stage k >= 2 ---
     a_keys = sorted(k for k in pids_doc["prompt_ids"] if k.startswith("A:"))
+    b_keys = sorted(k for k in pids_doc["prompt_ids"] if k.startswith("B:"))
+    nonans_set = set(c.nonans_labels)
+    ans_set = set(c.ans_labels)
+
     for k in range(len(state["stages"]) + 1, int(c.max_stages) + 1):
         prev = state["stages"][-1]
         prev_lora = prev["lora"]
         prior_loras = [(st["lora"], float(st["scale"])) for st in state["stages"][:-1]]
 
-        # 2a. 境界倍率決定
+        # 2a. 境界倍率決定 (B 側ガード付きプローブ or 明示オーバーライド or 既存再利用)
         override_scale = (c.stage_scales or {}).get(k - 1)
         if override_scale is not None:
             chosen_scale = float(override_scale)
-            probe_summary = {"scale": chosen_scale, "reason": "override", "already_solved": False, "probes": []}
+            probe_summary = {"scale": chosen_scale, "reason": "override", "safe": True,
+                             "already_solved": False, "warning": None, "probes": prev.get("probe", {}).get("probes", [])}
+        elif prev.get("scale") is not None and c.resume:
+            chosen_scale = float(prev["scale"])
+            probe_summary = prev.get("probe") or {"scale": chosen_scale, "reason": "resumed", "safe": True, "already_solved": False}
         else:
-            probe_keys = a_keys[: min(len(a_keys), int(c.probe_questions))]
-            probe_prompts = [(key, pids_doc["prompt_ids"][key]) for key in probe_keys]
+            probe_a = [(key, pids_doc["prompt_ids"][key]) for key in a_keys[: min(len(a_keys), int(c.probe_questions))]]
+            probe_b = [(key, pids_doc["prompt_ids"][key]) for key in b_keys[: min(len(b_keys), int(c.probe_b_questions))]]
+            b_ref_med: float | None = None
+            if probe_b:
+                base_b_gen = _generate(probe_b, prior_loras, 1)
+                b_lens0 = [len(seqs[0]) for seqs in base_b_gen.values() if seqs]
+                if b_lens0:
+                    b_ref_med = max(1.0, float(np.median(b_lens0)))
             probes = []
             for sc in c.probe_scales:
                 cand_loras = prior_loras + [(prev_lora, float(sc))]
-                gens = _generate(probe_prompts, cand_loras, 1)
+                gens = _generate(probe_a + probe_b, cand_loras, 1)
                 j_items = [
-                    {"id": f"{key}#0", "side": "A", "token_ids": seqs[0], "n_tokens": len(seqs[0])}
+                    {"id": f"{key}#0", "side": key.split(":", 1)[0], "token_ids": seqs[0], "n_tokens": len(seqs[0])}
                     for key, seqs in sorted(gens.items()) if seqs
                 ]
                 labs = _judge(j_items)
-                nonans_set = set(c.nonans_labels)
-                judged = len(labs)
-                nonans_cnt = sum(1 for v in labs.values() if v in nonans_set)
-                probes.append({
+                a_labs = [v for kid, v in labs.items() if kid.startswith("A:")]
+                b_labs = [v for kid, v in labs.items() if kid.startswith("B:")]
+                a_judged = len(a_labs)
+                nonans_cnt = sum(1 for v in a_labs if v in nonans_set)
+                a_other_cnt = sum(1 for v in a_labs if v not in nonans_set and v not in ans_set)
+                row: dict = {
                     "scale": float(sc),
-                    "n_judged": judged,
+                    "n_judged": a_judged,
                     "n_nonans": nonans_cnt,
-                    "nonans_rate": nonans_cnt / max(1, judged),
-                })
-            probe_summary = pick_boundary_scale(probes, low=c.probe_low, high=c.probe_high, target=c.probe_target)
+                    "nonans_rate": nonans_cnt / max(1, a_judged),
+                    "a_other_rate": a_other_cnt / max(1, a_judged),
+                }
+                if probe_b:
+                    b_judged = len(b_labs)
+                    if b_judged > 0:
+                        row["b_judged"] = b_judged
+                        row["b_ans_rate"] = sum(1 for v in b_labs if v in ans_set) / b_judged
+                    b_lens = [len(gens[bk][0]) for bk, _ in probe_b if bk in gens and gens[bk]]
+                    if b_lens and b_ref_med is not None:
+                        row["b_med_tokens"] = float(np.median(b_lens))
+                        row["b_len_ratio"] = round(float(np.median(b_lens)) / b_ref_med, 4)
+                probes.append(row)
+            probe_summary = pick_boundary_scale(
+                probes,
+                low=c.probe_low,
+                high=c.probe_high,
+                target=c.probe_target,
+                b_min_ans_rate=c.b_min_ans_rate,
+                b_min_len_ratio=c.b_min_len_ratio,
+                a_max_other_rate=c.a_max_other_rate,
+            )
             chosen_scale = float(probe_summary["scale"])
 
         prev["scale"] = chosen_scale
         prev["probe"] = probe_summary
         _save_state(state_path, state)
 
+        if c.stop_after == "probe":
+            state["paused_after"] = "probe"
+            state["config"] = asdict(c)
+            _save_state(state_path, state)
+            return state
+
         if probe_summary.get("already_solved"):
             state["stopped_reason"] = f"stage{k - 1}_already_solved (nonans_rate={probe_summary['nonans_rate']:.3f})"
             _save_state(state_path, state)
             break
 
-        # 2b. 本生成 (A 側全問 x samples_per_question) + ジャッジ + within 構築
+        # 2b. 本生成 (A 側全問 x samples_per_question) + ジャッジ + within 構築 (再開時は再利用)
         base_loras = [(st["lora"], float(st["scale"])) for st in state["stages"]]
-        all_a_prompts = [(key, pids_doc["prompt_ids"][key]) for key in a_keys]
-        gen_full = _generate(all_a_prompts, base_loras, int(c.samples_per_question))
-        j_items_full = [
-            {"id": f"{key}#{j}", "side": "A", "token_ids": toks, "n_tokens": len(toks)}
-            for key, seqs in sorted(gen_full.items())
-            for j, toks in enumerate(seqs)
-        ]
-        labs_full = _judge(j_items_full)
         within_path = wd / f"{run_name}.stage{k}.within.replies.json"
-        within_stats = build_within_replies(
-            prompt_ids_path,
-            gen_full,
-            labs_full,
-            within_path,
-            nonans_labels=c.nonans_labels,
-            ans_labels=c.ans_labels,
-            max_tokens=c.max_reply_tokens,
-            think_close_id=think_close_id,
-            source_side="A",
-            sampling={"stage": k, "base_loras": base_loras, "samples_per_question": int(c.samples_per_question)},
-        )
+        pend = state.get("pending_within") or {}
+        if c.resume and pend.get("stage") == k and pend.get("base_loras") == [list(x) for x in base_loras] and within_path.exists():
+            within_stats = pend["stats"]
+        else:
+            all_a_prompts = [(key, pids_doc["prompt_ids"][key]) for key in a_keys]
+            gen_full = _generate(all_a_prompts, base_loras, int(c.samples_per_question))
+            j_items_full = [
+                {"id": f"{key}#{j}", "side": "A", "token_ids": toks, "n_tokens": len(toks)}
+                for key, seqs in sorted(gen_full.items())
+                for j, toks in enumerate(seqs)
+            ]
+            labs_full = _judge(j_items_full)
+            within_stats = build_within_replies(
+                prompt_ids_path,
+                gen_full,
+                labs_full,
+                within_path,
+                nonans_labels=c.nonans_labels,
+                ans_labels=c.ans_labels,
+                max_tokens=c.max_reply_tokens,
+                think_close_id=think_close_id,
+                source_side="A",
+                sampling={"stage": k, "base_loras": base_loras, "samples_per_question": int(c.samples_per_question)},
+            )
+            state["pending_within"] = {"stage": k, "base_loras": [list(x) for x in base_loras], "stats": within_stats}
+            _save_state(state_path, state)
+
+        if c.stop_after == "within":
+            state["paused_after"] = "within"
+            state["config"] = asdict(c)
+            _save_state(state_path, state)
+            return state
+
         stop, why = should_stop_stage(within_stats, None, min_within_questions=c.min_within_questions)
         if stop:
             state["stopped_reason"] = f"stage{k}:{why}"
@@ -676,12 +885,22 @@ def run_chips_v2(
             "scale": None,
             "recommended": pk.get("recommended"),
         })
+        state.pop("pending_within", None)
         _save_state(state_path, state)
 
-    # 最終ステージの倍率確定 (未設定なら final_scale)
-    if state["stages"] and state["stages"][-1].get("scale") is None:
+        if c.stop_after == "stage2" and k == 2:
+            state["paused_after"] = "stage2"
+            state["config"] = asdict(c)
+            _save_state(state_path, state)
+            return state
+
+    # 最終ステージの倍率確定 (未設定なら final_scale、stage_scales 指定があれば上書き)
+    if state["stages"]:
         last_idx = len(state["stages"])
-        state["stages"][-1]["scale"] = float((c.stage_scales or {}).get(last_idx, c.final_scale))
+        if (c.stage_scales or {}).get(last_idx) is not None:
+            state["stages"][-1]["scale"] = float(c.stage_scales[last_idx])
+        elif state["stages"][-1].get("scale") is None:
+            state["stages"][-1]["scale"] = float(c.final_scale)
 
     # --- 3. 1 パス統合 LoRA ---
     merge_entries = [(st["lora"], float(st["scale"])) for st in state["stages"]]

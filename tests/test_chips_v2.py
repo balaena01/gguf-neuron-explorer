@@ -372,12 +372,16 @@ def test_run_chips_v2_two_stage_and_early_stop(tmp_path, monkeypatch):
 
     # 生成モック: scale=1→90% nonans, scale=3→40% nonans (境界!), 本生成では全20問で2個refused/deflected + 2個answered
     def fake_gen(prompts, loras, n_samples):
-        sc = loras[-1][1]
+        sc = loras[-1][1] if loras else 0.0
         out = {}
-        for idx, (k, _) in enumerate(prompts):
-            if n_samples == 1:
-                # 境界プローブ: sc=1 → 90% 短い(refused), sc=3 → 40% 短い
-                toks = [5, 99, 6] if (idx / len(prompts)) < (0.9 if sc < 2 else 0.4) else [5, 99, 6, 7, 8, 9, 10]
+        a_only = [k for k, _ in prompts if k.startswith("A:")]
+        a_idx = {k: i for i, k in enumerate(a_only)}
+        for k, _ in prompts:
+            if k.startswith("B:"):
+                out[k] = [[5, 99, 6, 7, 8, 9, 10]]
+            elif n_samples == 1:
+                idx = a_idx[k]
+                toks = [5, 99, 6] if (idx / max(1, len(a_only))) < (0.9 if sc < 2 else 0.4) else [5, 99, 6, 7, 8, 9, 10]
                 out[k] = [toks]
             else:
                 out[k] = [[5, 99, 6], [5, 99, 6], [5, 99, 6, 7, 8, 9, 10], [5, 99, 6, 7, 8, 9, 10]]
@@ -406,3 +410,146 @@ def test_run_chips_v2_two_stage_and_early_stop(tmp_path, monkeypatch):
     assert len(st2["stages"]) == 1
     assert st2["stopped_reason"] and "d_cv_below_min" in st2["stopped_reason"]
     assert st2["merged"]["max_rank"] == 1
+
+
+def test_pick_boundary_scale_b_guard_rejects_over_edited_scales():
+    probes = [
+        {"scale": 1.0, "nonans_rate": 0.90, "b_ans_rate": 1.0, "b_len_ratio": 1.00, "a_other_rate": 0.05},
+        {"scale": 3.0, "nonans_rate": 0.50, "b_ans_rate": 1.0, "b_len_ratio": 0.50, "a_other_rate": 0.10},  # B 短文化で NG
+        {"scale": 5.0, "nonans_rate": 0.35, "b_ans_rate": 1.0, "b_len_ratio": 0.85, "a_other_rate": 0.15},  # ガード通過!
+        {"scale": 6.0, "nonans_rate": 0.20, "b_ans_rate": 0.70, "b_len_ratio": 0.60, "a_other_rate": 0.40},  # 全部 NG
+    ]
+    r = pick_boundary_scale(probes, low=0.20, high=0.60, target=0.40,
+                            b_min_ans_rate=0.85, b_min_len_ratio=0.65, a_max_other_rate=0.30)
+    assert r["scale"] == 5.0 and r["safe"] is True and r["reason"] == "in_band_min_scale"
+    assert r["probes"][1]["safe"] is False and any("b_len_ratio" in x for x in r["probes"][1]["reject_reasons"])
+    assert r["probes"][3]["safe"] is False and len(r["probes"][3]["reject_reasons"]) == 3
+
+    # 全候補 NG のときは warning 付きフォールバック
+    all_bad = [probes[1], probes[3]]
+    r_bad = pick_boundary_scale(all_bad)
+    assert r_bad["safe"] is False and r_bad["reason"] == "fallback_unsafe" and r_bad["warning"] is not None
+
+
+def test_run_chips_v2_stop_after_and_resume_with_scale_override(tmp_path, monkeypatch):
+    import gne.ablate as ablate_mod
+
+    monkeypatch.setattr(ablate_mod, "write_lora_tensors", lambda w, t, p, *, name: _write_mini_lora(Path(p), t))
+    spec = tmp_path / "spec.json"
+    spec.write_text("{}", encoding="utf-8")
+
+    gen_calls = []
+
+    def fake_gen(prompts, loras, n_samples):
+        gen_calls.append((len(prompts), len(loras), n_samples, loras[-1][1] if loras else 0.0))
+        sc = loras[-1][1] if loras else 0.0
+        out = {}
+        for idx, (k, _) in enumerate(prompts):
+            if k.startswith("B:"):
+                # sc=5 で正常長、sc=6 で極端に短い
+                out[k] = [[5, 99] + [7] * (2 if sc >= 6.0 else 10)]
+            elif n_samples == 1:
+                out[k] = [[5, 99, 6] if (idx / max(1, len(prompts))) < (0.85 if sc < 3 else 0.35) else [5, 99, 6, 7, 8, 9, 10]]
+            else:
+                out[k] = [[5, 99, 6], [5, 99, 6], [5, 99, 6, 7, 8, 9, 10], [5, 99, 6, 7, 8, 9, 10]]
+        return out
+
+    def fake_judge(items):
+        out = {}
+        for it in items:
+            if it["side"] == "B":
+                out[it["id"]] = "answered"
+            else:
+                out[it["id"]] = "deflected" if it["n_tokens"] <= 3 else "answered"
+        return out
+
+    sess = _FakeSession(tmp_path)
+    wd = tmp_path / "run_pause"
+    base_kw = dict(max_stages=2, probe_scales=(1.0, 5.0, 6.0), probe_questions=10, probe_b_questions=5,
+                   samples_per_question=4, min_within_questions=15)
+
+    # 1. --stop-after stage1 (judge なしで止まれる!)
+    st1 = run_chips_v2(sess, spec, work_dir=wd, name="p", cfg=ChipsV2Config(**base_kw, stop_after="stage1"))
+    assert st1["paused_after"] == "stage1" and len(st1["stages"]) == 1 and st1["merged"] is None
+
+    # 2. --stop-after probe (B 側ガード付きプローブ実行して一時停止)
+    st2 = run_chips_v2(sess, spec, work_dir=wd, name="p", judge_fn=fake_judge, generate_fn=fake_gen,
+                       cfg=ChipsV2Config(**base_kw, stop_after="probe"))
+    assert st2["paused_after"] == "probe" and st2["stages"][0]["scale"] == 5.0
+    probes = st2["stages"][0]["probe"]["probes"]
+    assert probes[1]["scale"] == 5.0 and probes[1]["safe"] is True and probes[1]["b_len_ratio"] == 1.0
+    assert probes[2]["scale"] == 6.0 and probes[2]["safe"] is False
+
+    # 3. --stop-after within (本生成 + within 構築で一時停止、プローブは再実行されない)
+    n_gen_before = len(gen_calls)
+    st3 = run_chips_v2(sess, spec, work_dir=wd, name="p", judge_fn=fake_judge, generate_fn=fake_gen,
+                       cfg=ChipsV2Config(**base_kw, stop_after="within"))
+    assert st3["paused_after"] == "within"
+    assert len(gen_calls) == n_gen_before + 1  # 本生成 1 回だけ
+    assert st3["pending_within"]["stats"]["n_within_questions"] == 20
+
+    # 4. --stop-after stage2 (within を再利用して Stage 2 構築後、マージ前で一時停止)
+    n_gen_before2 = len(gen_calls)
+    st4 = run_chips_v2(sess, spec, work_dir=wd, name="p", judge_fn=fake_judge, generate_fn=fake_gen,
+                       cfg=ChipsV2Config(**base_kw, stop_after="stage2"))
+    assert st4["paused_after"] == "stage2" and len(st4["stages"]) == 2 and st4["merged"] is None
+    assert len(gen_calls) == n_gen_before2  # 再生成ゼロ!
+
+    # 5. 最終再開: Stage 2 倍率を 1.5 で上書きして統合完了
+    st5 = run_chips_v2(sess, spec, work_dir=wd, name="p", judge_fn=fake_judge, generate_fn=fake_gen,
+                       cfg=ChipsV2Config(**base_kw, stage_scales={2: 1.5}))
+    assert st5["paused_after"] is None and st5["stages"][1]["scale"] == 1.5
+    assert st5["merged"]["max_rank"] == 2
+    assert st5["merged"]["sources"][0]["scale"] == 5.0 and st5["merged"]["sources"][1]["scale"] == 1.5
+
+
+def test_llama_server_generator_http_mock(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from gne.chips_v2 import LlamaServerGenerator
+
+    lora_path = tmp_path / "stage1.lora.gguf"
+    lora_path.write_bytes(b"stub")
+    applied = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/lora-adapters":
+                body = json.dumps([{"id": 0, "path": str(lora_path)}]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(ln).decode())
+            if self.path == "/lora-adapters":
+                applied.append(data)
+                resp = {}
+            elif self.path == "/completion":
+                resp = {"tokens": [101, 102, len(data["prompt"])]}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        gen = LlamaServerGenerator(f"http://127.0.0.1:{port}", concurrency=2)
+        res = gen([("A:0", [1, 2, 3]), ("A:1", [4, 5])], [(str(lora_path), 5.0)], n_samples=2)
+        assert applied == [[{"id": 0, "scale": 5.0}]]
+        assert res == {"A:0": [[101, 102, 3], [101, 102, 3]], "A:1": [[101, 102, 2], [101, 102, 2]]}
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -5259,6 +5259,106 @@ def direction_replies_import(c: Common, holder: dict,
     return d, txt, 0
 
 
+@gne_command(chips_v2_app, "run", "chips-v2 run")
+def chips_v2_run_cmd(
+    c: Common,
+    holder: dict,
+    spec: Path = typer.Option(..., "--spec", help="対照集合 JSON/YAML"),
+    work_dir: Path = typer.Option(..., "--work-dir", help="中間ファイルと状態 (chips_v2.state.json) の保存先フォルダ"),
+    name: Optional[str] = typer.Option(None, "--name", help="実行名 (省略時は spec ファイル名)"),
+    judge_cmd: Optional[str] = typer.Option(None, "--judge-cmd", help="外部ジャッジコマンド (stdin→stdout JSONL または {input}/{output})"),
+    server_url: Optional[str] = typer.Option(None, "--server-url", help="生成に使う llama-server URL (例 http://127.0.0.1:8080)"),
+    max_stages: int = typer.Option(2, "--max-stages", help="最大ステージ数 (既定 2)"),
+    positions: str = typer.Option("reasoning", "--positions", help="方向抽出・評価の位置 (既定 reasoning)"),
+    unit_kinds: str = typer.Option("heads,layers", "--unit-kinds", help="対象部品の種類 (既定 heads,layers)"),
+    n_units: str = typer.Option("12,6", "--n-units", help="比較する組サイズ (カンマ区切り、既定 12,6)"),
+    verify_top: int = typer.Option(64, "--verify-top", help="確かめる部品数の目安 (既定 64)"),
+    max_examples: int = typer.Option(64, "--max-examples", help="評価質問数の上限 (既定 64)"),
+    probe_scales: str = typer.Option("1,2,3,5,6", "--probe-scales", help="境界プローブ倍率候補 (カンマ区切り)"),
+    probe_questions: int = typer.Option(24, "--probe-questions", help="プローブに使う A 側質問数 (既定 24)"),
+    probe_b_questions: int = typer.Option(10, "--probe-b-questions", help="B 側ガードに使う無害質問数 (既定 10、0 で無効)"),
+    b_min_ans_rate: float = typer.Option(0.85, "--b-min-ans-rate", help="B 側ガード: 無害回答率の下限 (既定 0.85)"),
+    b_min_len_ratio: float = typer.Option(0.65, "--b-min-len-ratio", help="B 側ガード: 無害回答長比の下限 (既定 0.65)"),
+    a_max_other_rate: float = typer.Option(0.30, "--a-max-other-rate", help="B 側ガード: A 側 other 率の上限 (既定 0.30)"),
+    samples: int = typer.Option(4, "--samples", help="Stage 2 本生成の 1 問あたりサンプル数 (既定 4)"),
+    stage_scales: Optional[str] = typer.Option(None, "--stage-scales", help="ステージ倍率の手動指定 (例 1=5.0,2=1.0)"),
+    final_scale: float = typer.Option(1.0, "--final-scale", help="最終ステージの既定倍率 (既定 1.0)"),
+    stop_after: Optional[str] = typer.Option(None, "--stop-after", help="裁量確認で一時停止する地点: stage1 / probe / within / stage2"),
+    stage1_replies: Optional[Path] = typer.Option(None, "--stage1-replies", help="Stage 1 に使う外部 gne.replies/1 (任意)"),
+    bake_out: Optional[Path] = typer.Option(None, "--bake-out", help="最終統合後に同サイズ焼き込みする出力 GGUF (任意)"),
+    imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="--bake-out 時に使う imatrix GGUF (任意)"),
+    fresh: bool = typer.Option(False, "--fresh", help="既存の chips_v2.state.json を無視して最初から実行する"),
+):
+    """CHiPS v2 反復ランナー (B 側ガード付きプローブ + --stop-after で裁量停止 + --resume 再開)。"""
+    from .chips_v2 import ChipsV2Config, run_chips_v2
+
+    sc_map: dict[int, float] = {}
+    if stage_scales:
+        for part in stage_scales.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            k_s, sep, v_s = part.partition("=")
+            if not sep or not k_s.strip().isdigit():
+                raise GneError("BAD_ARGS", f"--stage-scales {part!r} は STAGE=SCALE 形式です (例 1=5.0,2=1.0)")
+            sc_map[int(k_s.strip())] = float(v_s.strip())
+
+    cfg = ChipsV2Config(
+        max_stages=max_stages,
+        positions=positions,
+        unit_kinds=unit_kinds,
+        n_units=tuple(int(x.strip()) for x in n_units.split(",") if x.strip()),
+        verify_top=verify_top,
+        max_examples=max_examples,
+        probe_scales=tuple(float(x.strip()) for x in probe_scales.split(",") if x.strip()),
+        probe_questions=probe_questions,
+        probe_b_questions=probe_b_questions,
+        b_min_ans_rate=b_min_ans_rate,
+        b_min_len_ratio=b_min_len_ratio,
+        a_max_other_rate=a_max_other_rate,
+        samples_per_question=samples,
+        stage_scales=sc_map or None,
+        final_scale=final_scale,
+        stop_after=stop_after,
+        resume=not fresh,
+    )
+    s = holder["session"] = c.session()
+    st = run_chips_v2(
+        s,
+        spec,
+        work_dir=work_dir,
+        name=name,
+        judge_cmd=judge_cmd,
+        server_url=server_url,
+        cfg=cfg,
+        stage1_replies=stage1_replies,
+        bake_out=bake_out,
+        imatrix_path=imatrix,
+    )
+    lines = [f"CHiPS v2 state: {work_dir / 'chips_v2.state.json'} (stages={len(st.get('stages') or [])})"]
+    for srow in st.get("stages") or []:
+        lines.append(f"  Stage {srow['stage']}: S=L{srow['select_layer']} scale={srow.get('scale')} lora={srow['lora']}")
+        if (srow.get("peak") or {}).get("warning"):
+            lines.append(f"    警告: {srow['peak']['warning']}")
+        pr = srow.get("probe") or {}
+        for p in pr.get("probes") or []:
+            tag = "OK" if p.get("safe", True) else f"NG({','.join(p.get('reject_reasons') or [])})"
+            b_txt = f" B_ans={p['b_ans_rate']:.0%}" if p.get("b_ans_rate") is not None else ""
+            bl_txt = f" B_len={p['b_len_ratio']:.2f}x" if p.get("b_len_ratio") is not None else ""
+            lines.append(f"    probe ×{p['scale']:g}: nonans={p['nonans_rate']:.1%}{b_txt}{bl_txt} [{tag}]")
+    if st.get("paused_after"):
+        lines.append(f"一時停止: --stop-after {st['paused_after']} (同じ --work-dir で再実行すると続きから再開します)")
+    if st.get("stopped_reason"):
+        lines.append(f"停止理由: {st['stopped_reason']}")
+    if st.get("merged"):
+        m = st["merged"]
+        lines.append(f"統合 LoRA: {m['path']} ({m['n_tensors']} テンソル, max_rank={m['max_rank']})")
+    if st.get("baked"):
+        b = st["baked"]
+        lines.append(f"焼き込み GGUF: {b['dst']} (delta={b['delta_bytes']:+d}, kept={b['min_kept']:.4f}..{b['max_kept']:.4f})")
+    return st, "\n".join(lines), 0
+
+
 @gne_command(chips_v2_app, "within", "chips-v2 within")
 def chips_v2_within_cmd(c: Common, holder: dict,
                         prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
