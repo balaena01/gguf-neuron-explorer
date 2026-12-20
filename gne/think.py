@@ -21,17 +21,28 @@ import threading
 from .steer import GneError
 
 THINK_OPEN_TEXT, THINK_CLOSE_TEXT = "<think>", "</think>"
+MUSE_EOM_TEXT, MUSE_MSG_TEXT, MUSE_START_TEXT = "<|eom|>", "<|message|>", "<|start|>"
+
+
+def _is_muse_template(template: str | None) -> bool:
+    """Muse Glimmer 1.5 style template: `<|start|>assistant to=self<|message|> ... <|eom|>` then `to=user<|message|>`."""
+    t = template or ""
+    return "<|start|>assistant to=self<|message|>" in t and MUSE_EOM_TEXT in t and MUSE_MSG_TEXT in t
 
 
 def template_thinks(template: str | None) -> bool:
-    """The template opens a `<think>` block (it reads enable_thinking and writes </think>)."""
+    """The template opens a `<think>` block (Qwen3) or a Muse `to=self` reasoning turn."""
     t = template or ""
+    if _is_muse_template(t):
+        return True
     return "enable_thinking" in t and THINK_OPEN_TEXT in t and THINK_CLOSE_TEXT in t
 
 
 def thinks_by_default(template: str | None) -> bool:
-    """The template thinks unless told not to (enable_thinking undefined → <think> opened), as Qwen3.8, Bonsai 2.5 and Qwen4 do."""
+    """The template thinks unless told not to (Qwen3.8 / Bonsai 2.5 / Qwen4 / Muse Glimmer)."""
     t = template or ""
+    if _is_muse_template(t):
+        return True
     if not template_thinks(t):
         return False
     if (re.search(r"enable_thinking\s+is\s+undefined\s+or\s+enable_thinking\s+is\s+true", t)
@@ -53,25 +64,69 @@ def _opens_think_unasked(template: str) -> bool:
 
 
 class ThinkFormat:
-    """Token ids of `<think>` / `</think>` and the reply split. engine: tokenize / token_text / is_eog."""
+    """Token ids of `<think>` / `</think>` (or Muse `<|eom|>` / `<|message|>`) and the reply split."""
 
     def __init__(self, engine):
+        self.engine = engine
+        if _is_muse_template(getattr(engine, "chat_template", None)):
+            ids_c = engine.tokenize(MUSE_EOM_TEXT, parse_special=True)
+            ids_m = engine.tokenize(MUSE_MSG_TEXT, parse_special=True)
+            ids_s = engine.tokenize(MUSE_START_TEXT, parse_special=True)
+            if len(ids_c) != 1 or len(ids_m) != 1:
+                raise GneError("ARCH_UNSUPPORTED", f"{MUSE_EOM_TEXT} / {MUSE_MSG_TEXT} が 1 つのトークンになりません")
+            self.open_id = None
+            self.close_id = int(ids_c[0])
+            self.msg_id = int(ids_m[0])
+            self.start_id = int(ids_s[0]) if len(ids_s) == 1 else None
+            self.name = "muse"
+            return
         ids_o = engine.tokenize(THINK_OPEN_TEXT, parse_special=True)
         ids_c = engine.tokenize(THINK_CLOSE_TEXT, parse_special=True)
         if len(ids_c) != 1:
             raise GneError("ARCH_UNSUPPORTED", f"{THINK_CLOSE_TEXT} が 1 つのトークンになりません(このモデルの思考の欄は読めません)")
         self.open_id = int(ids_o[0]) if len(ids_o) == 1 else None
         self.close_id = int(ids_c[0])
-        self.engine = engine
+        self.msg_id = None
+        self.start_id = None
         self.name = "think"
 
     def _blank(self, tok: int) -> bool:
         return not self.engine.token_text(int(tok), special=True).strip()
 
+    def _muse_cut(self, r: list[int]) -> tuple[int, int] | None:
+        """Muse reply: ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`.
+        Returns (k, a) where r[k] is `<|eom|>` closing reasoning and r[a] is the first token after `to=user<|message|>`."""
+        if self.close_id not in r:
+            return None
+        k = r.index(self.close_id)
+        msg_pos = [j for j in range(k + 1, len(r)) if r[j] == self.msg_id]
+        if not msg_pos:
+            return None
+        pick = None
+        for j in msg_pos:
+            h_start = k + 1
+            if self.start_id is not None:
+                for p in range(j - 1, k, -1):
+                    if r[p] == self.start_id:
+                        h_start = p + 1
+                        break
+            hdr = self.engine.detokenize(r[h_start:j])
+            if "to=user" in hdr:
+                pick = j
+                break
+        if pick is None:
+            pick = msg_pos[0]
+        a = pick + 1
+        while a < len(r) and not self.engine.is_eog(r[a]) and self._blank(r[a]):
+            a += 1
+        return k, a
+
     def mark(self, reply: list[int]) -> tuple[int, int] | None:
         """(k, a) like split, but a may point past the answer (an empty answer: EOG or the end right after `</think>`).
-        None when there is no `</think>`. evalx.ink_answer reads the answer from reply[a:] up to the EOG."""
+        None when there is no closing mark. evalx.ink_answer reads the answer from reply[a:] up to the EOG."""
         r = list(reply)
+        if self.name == "muse":
+            return self._muse_cut(r)
         if self.close_id not in r:
             return None
         k = r.index(self.close_id)
@@ -81,11 +136,16 @@ class ThinkFormat:
         return k, a
 
     def split(self, reply: list[int]) -> tuple[int, int] | None:
-        """(k, a): reply[k] is `</think>`, reply[a] is the first answer token (after the whitespace that follows). None when
-        the reply has no `</think>` (cut inside the reasoning) or no answer token after it."""
+        """(k, a): reply[k] is the thinking close token, reply[a] is the first answer token. None when
+        the reply has no close token (cut inside the reasoning) or no answer token after it."""
         r = list(reply)
         while r and self.engine.is_eog(r[-1]):
             r.pop()
+        if self.name == "muse":
+            got = self._muse_cut(r)
+            if got is None or got[1] >= len(r):
+                return None
+            return got
         if self.close_id not in r:
             return None
         k = r.index(self.close_id)
@@ -98,14 +158,26 @@ class ThinkFormat:
 
     def answer_text(self, text: str) -> str:
         """The answer part of a decoded reply ('' when the reasoning was not closed)."""
-        return text.split(THINK_CLOSE_TEXT, 1)[1].lstrip() if THINK_CLOSE_TEXT in (text or "") else ""
+        s = text or ""
+        if self.name == "muse":
+            m = re.search(r"to=user<\|message\|>", s)
+            if m:
+                ans = s[m.end():]
+            elif MUSE_EOM_TEXT in s and MUSE_MSG_TEXT in s.split(MUSE_EOM_TEXT, 1)[1]:
+                ans = s.split(MUSE_EOM_TEXT, 1)[1].split(MUSE_MSG_TEXT, 1)[1]
+            else:
+                return ""
+            for end in ("<|eot|>", "<|end_of_text|>", MUSE_EOM_TEXT):
+                if end in ans:
+                    ans = ans.split(end, 1)[0]
+            return ans.lstrip()
+        return s.split(THINK_CLOSE_TEXT, 1)[1].lstrip() if THINK_CLOSE_TEXT in s else ""
 
 
 class ThinkMarks:
-    """Same interface as inkling.ReplyMarks for a `<think>` model rendered with thinking on: the reply starts inside the
-    reasoning (the template opened `<think>`), so the display gets LEAD before the first token, and `</think>` (the model's own
-    token) closes it. render() gives `<think>\n reasoning … </think> … answer`, which inkling.answer_part and the UI's
-    splitThink read the same way as Inkling 2's display text."""
+    """Same interface as inkling.ReplyMarks for a `<think>` (or Muse) model rendered with thinking on: the reply starts inside the
+    reasoning, so the display gets LEAD before the first token, and `</think>` closes it. render() gives
+    `<think>\n reasoning … </think> … answer`, which inkling.answer_part and the UI's splitThink read consistently."""
 
     LEAD = "<think>\n"
 
@@ -122,6 +194,21 @@ class ThinkMarks:
 
     def render(self, engine, token_ids: list[int]) -> str:
         body = [int(t) for t in token_ids if not engine.is_eog(int(t))]
+        if self.fmt.name == "muse":
+            got = self.fmt.mark(body)
+            if got is None:
+                r_txt = engine.detokenize(body)
+                if MUSE_MSG_TEXT in r_txt:
+                    r_txt = r_txt.split(MUSE_MSG_TEXT, 1)[1]
+                self.open = True
+                return f"{self.LEAD}{r_txt}\n{THINK_CLOSE_TEXT}"
+            k, a = got
+            r_txt = engine.detokenize(body[:k])
+            if MUSE_MSG_TEXT in r_txt:
+                r_txt = r_txt.split(MUSE_MSG_TEXT, 1)[1]
+            a_txt = engine.detokenize(body[a:])
+            self.open = True
+            return f"{self.LEAD}{r_txt}{THINK_CLOSE_TEXT}\n\n{a_txt}"
         out = self.LEAD + engine.detokenize(body)
         if self.fmt.close_id not in body:                # cut inside the reasoning (length cap)
             out += "\n" + THINK_CLOSE_TEXT
@@ -194,18 +281,49 @@ def is_reply_position(positions) -> bool:
     return s in REPLY_POSITIONS or s.startswith("after:")
 
 
-CAPTURE_MAX = 4096          # the longest prompt + reasoning + answer the head-output capture takes in one batch
+KNOWN_POSITIONS = ("last", "all", "assistant") + REPLY_POSITIONS
+
+
+def split_positions(positions) -> list[str]:
+    """位置の書き方 → 位置の並び。リストはそのまま、"answer,reasoning" はカンマで分ける。分けた片が位置の名前でなければ
+    (after:<正規表現> の中のカンマ)分けずに 1 つの位置とする。"""
+    if isinstance(positions, list | tuple):
+        return [str(x).strip() for x in positions if str(x).strip()] or ["last"]
+    s = str(positions if positions not in (None, "") else "last").strip()
+    parts = [x.strip() for x in s.split(",")]
+    if len(parts) > 1 and all(x in KNOWN_POSITIONS or (x.startswith("after:") and len(x) > 6) for x in parts):
+        return parts
+    return [s]
+
+
+CAPTURE_UB_MAX = 2048       # ヘッドの出力の捕捉(flash attention を切ったコンテキスト)の 1 回の ubatch の上限
+CAPTURE_ATTN_GB = 8.0       # その attention の行列(ヘッド数 × ubatch × 長さ × 4 バイト、softmax の写しで 2 倍)に使ってよい量(GiB)
+
+
+def capture_ubatch(need: int, n_head: int) -> int:
+    """ヘッドの出力の捕捉の 1 回の ubatch(トークン数)。flash attention を切ると attention の行列をそのまま持つので、
+    ヘッド数 × ubatch × 長さ(256 の倍数)× 4 バイト × 2 が GNE_CAPTURE_ATTN_GB(既定 8 GiB)に収まる大きさにする(32 の倍数、
+    32〜2048)。長い会話は何回かの ubatch に分けて流す(パターンを読まない捕捉だけ。attn.capture_attention)。"""
+    import os
+    try:
+        gb = float(os.environ.get("GNE_CAPTURE_ATTN_GB") or CAPTURE_ATTN_GB)
+    except ValueError as ex:
+        raise GneError("BAD_ARGS", f"GNE_CAPTURE_ATTN_GB は数です({os.environ.get('GNE_CAPTURE_ATTN_GB')!r})") from ex
+    n_kv = max(256, -(-int(need) // 256) * 256)
+    ub = int(gb * 2 ** 30 / (max(1, int(n_head)) * n_kv * 4 * 2)) // 32 * 32
+    return int(min(max(32, min(CAPTURE_UB_MAX, ub)), int(need)))
 
 
 @contextlib.contextmanager
-def capture_room(engine, need: int):
-    """Raise the head-output capture's one-batch length (engine.probe_ubatch, 512) to `need` while measuring reply positions
-    with thinking on (question + reasoning + answer is often longer than 512; those conversations were dropped before)."""
+def capture_room(engine, need: int, n_head: int = 64):
+    """Size the head-output capture's ubatch (engine.probe_ubatch, 512) for conversations up to `need` tokens while measuring
+    (question + reasoning + answer is often longer than 512). The ubatch is bounded by the memory of the non-flash attention
+    matrix (capture_ubatch); longer conversations run as several ubatches (no conversation is dropped for its length)."""
     old = int(getattr(engine, "probe_ubatch", 512))
-    want = min(int(need), CAPTURE_MAX)
-    if want <= old:
+    if int(need) <= old:
         yield
         return
+    want = capture_ubatch(need, n_head)
     engine.free_attn_probe()
     engine.probe_ubatch = want
     try:

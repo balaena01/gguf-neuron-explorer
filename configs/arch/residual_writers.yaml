@@ -24,7 +24,7 @@ candidates: [attn_output, ssm_out, shortconv.out_proj, ffn_down]
 verified: [qwen35, qwen3, llama, qwen4exp, sensenova_loop, lfm2, lfm2moe, lfm3, gemma3]
 
 # ライターの出力が norm を通ってから残差に足される arch(post-norm)。射影は厳密には保たれないので近似として警告する
-post_norm: [gemma2, gemma3, gemma3n, gemma4, gemma-embedding, olmo2, glm4, exaone4, grok, plamo2, plamo3, afmoe]
+post_norm: [gemma2, gemma3, gemma3n, gemma4, gemma-embedding, olmo2, glm4, exaone4, grok, plamo2, plamo3, afmoe, muse-glimmer]
 
 # MoE の ffn_down_exps / ffn_down_shexp はまだ扱わない(CHANGE-02 B で 3 次元の軸 1 に射影する)
 
@@ -56,7 +56,7 @@ output_norm:
   dflash:           {mixer: [post_attention_norm], ffn: [post_ffw_norm], kind: rms}
   grok:             {mixer: [attn_output_norm], ffn: [layer_output_norm, post_ffw_norm], kind: rms}
   muse-spark:       {mixer: [post_attention_norm], ffn: [post_ffw_norm], kind: scale}
-  muse-glimmer:     {mixer: [post_attention_norm], ffn: [post_ffw_norm], kind: scale}
+  muse-glimmer:     {mixer: [post_attention_norm], ffn: [post_ffw_norm], kind: rms}
 
 # post_attention_norm という名前のテンソルを持つが、それが MLP の手前の正規化(出力のあとではない)arch
 pre_ffn_post_attention: [qwen35, qwen35moe, qwen3next, sensenova_loop, glm4moe, gpt-oss, seed_oss, clef, nemotron_h, nemotron_h_moe]
@@ -101,4 +101,5 @@ capture:
   plamo2:  {checked: graph, mixer_post: attn_post_norm, mid: attn_residual}
   plamo3:  {checked: graph, head_out: kqv_out, mixer_out: attn_out, mixer_post: attn_post_norm, mid: attn_residual}
   afmoe:   {checked: graph, head_out: attn_gated, mixer_out: attn_o_proj, mixer_post: attn_post_norm, mid: ffn_inp}
+  muse-glimmer: {checked: graph, head_out: attn_gated, mixer_out: attn_o_proj, mixer_post: attn_post_norm, mid: ffn_inp, ffn_post: ffn_post_norm, embed: embd_norm}
   grok:    {checked: graph, head_out: kqv_out, mixer_post: attn_out_norm, mid: ffn_inp}
