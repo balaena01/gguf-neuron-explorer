@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -85,7 +86,8 @@ class DirectionSet:
         scale = {int(k[6:]): z[k] for k in z.files if k.startswith("scale_")}
         meta = {k: (z[k].item() if z[k].ndim == 0 else z[k].tolist()) for k in
                 ("method", "positions", "contrast_sha", "source", "n_rows_A", "n_rows_B", "base_layer", "base_positions",
-                 "same_reply", "stack_layers", "stack_read", "thinking", "reasoning_effort", "n_skipped_A", "n_skipped_B")
+                 "same_reply", "stack_layers", "stack_read", "thinking", "reasoning_effort", "n_skipped_A", "n_skipped_B",
+                 "replies_from", "base_lora", "per_question_mean")
                 if k in z.files}
         segments = [str(x) for x in z["segments"].tolist()] if "segments" in z.files else []
         seg = {i: {int(L): z[f"seg{i}_layer_{L}"].astype(np.float32) for L in z["layers"] if f"seg{i}_layer_{L}" in z.files}
@@ -146,10 +148,13 @@ def segment_of(segs: list[tuple[int, int | None]], k: int) -> int | None:
     return None
 
 
-def save_directions(path: Path, cr, cs: ContrastSet, source: str, think: tuple | None = None) -> None:
-    """think: 方向を作ったときの描き方 (思考あり, effort)。思考ありのときだけ記録する(前の版の方向と同じ項目のまま)。"""
+def save_directions(path: Path, cr, cs: ContrastSet, source: str, think: tuple | None = None, *,
+                    base_lora: list[dict] | None = None) -> None:
+    """think: 方向を作ったときの描き方 (思考あり, effort)。base_lora: 土台の LoRA 記録。"""
     Ls = sorted(cr.directions)
     extra = {}
+    if base_lora:
+        extra["base_lora"] = json.dumps(base_lora, ensure_ascii=False, sort_keys=True)
     if think is not None and think[0]:
         extra["thinking"] = True
         if think[1] is not None:
@@ -167,6 +172,10 @@ def save_directions(path: Path, cr, cs: ContrastSet, source: str, think: tuple |
     sk = getattr(cr, "skipped", None)
     if sk:                                              # 思考ありの返事の位置: 思考の途中で上限に届いて外した返事の数
         extra["n_skipped_A"], extra["n_skipped_B"] = int(sk.get("A", 0)), int(sk.get("B", 0))
+    if isinstance(getattr(cr, "replies_from", None), dict):
+        extra["replies_from"] = json.dumps(cr.replies_from, ensure_ascii=False)
+    if getattr(cr, "per_question_mean", False):
+        extra["per_question_mean"] = True
     U = np.stack([cr.directions[L] / max(float(np.linalg.norm(cr.directions[L])), 1e-30) for L in Ls])
     np.savez(path, layers=np.array(Ls, dtype=np.int32), **{f"layer_{L}": cr.directions[L] for L in Ls},
              **{f"scale_{L}": cr.scale[L] for L in Ls}, **{f"act_{L}": a for L, a in (cr.act_diff or {}).items()},
@@ -176,52 +185,142 @@ def save_directions(path: Path, cr, cs: ContrastSet, source: str, think: tuple |
              n_rows_A=cr.n_rows["A"], n_rows_B=cr.n_rows["B"], **extra)
 
 
-def think_reply_directions(session, cs: ContrastSet, positions: str, *, max_examples: int | None = None, progress=None):
-    """思考ありの返事の位置(answer / response / reasoning / after:<正規表現>)の方向: 層ごとに、その位置の残差の A 側の平均 −
-    B 側の平均(think.py)。返事は書き換える前のモデル(側のレシピがあればそれを当てたモデル)の greedy の返事を使い回す
-    (inkling_pipeline.contrast_items)。思考の途中で上限に届いた返事は外し、その数を n_skipped_* に残す。最後の層は位置が
-    間引かれるので入れない。engine.thinking() の中で呼ぶ。"""
+def _question_weights(index: list, per_question: bool) -> np.ndarray:
+    """側の会話ごとの重み(和が 1)。per_question なら 1 /(質問の数 × その質問の会話の数)。"""
+    idx = np.asarray(index, dtype=np.int64)
+    if idx.size == 0:
+        return np.zeros(0)
+    if not per_question:
+        return np.full(idx.size, 1.0 / idx.size)
+    _, inv, cnt = np.unique(idx, return_inverse=True, return_counts=True)
+    return 1.0 / (len(cnt) * cnt[inv])
+
+
+def think_reply_directions(session, cs: ContrastSet, positions, *, max_examples: int | None = None, progress=None,
+                           per_question: bool = False):
+    """思考ありの返事の位置(answer / response / reasoning / after:<正規表現>)の方向。
+    positions にリストを渡すと 1 回の前向き計算で複数位置を同時に抽出する。"""
     from .capture import Capture
     from .inkling_pipeline import contrast_items, run_with
     from .reverse import ContrastResult
     from .think import ThinkFormat
+    multi = not isinstance(positions, str)
+    plist = list(positions) if multi else [positions]
     e = session.engine
-    ci = contrast_items(session, cs, positions, max_examples=max_examples, progress=progress, fmt=ThinkFormat(e))
+    cis = {pos: contrast_items(session, cs, pos, max_examples=max_examples, progress=progress, fmt=ThinkFormat(e))
+           for pos in plist}
     Ls = list(range(session.weights.n_main - 1))
     cap = Capture()
     names = {f"l_out-{L}": L for L in Ls}
-    need = max(len(ids) for sd in "AB" for ids, _ in ci["items"][sd])
+    need = max(len(ids) for ci in cis.values() for sd in "AB" for ids, _ in ci["items"][sd])
     rd = type("R", (), {})()
     rd.e, rd.cap, rd.need = e, cap, need
-    sums = {sd: {L: None for L in Ls} for sd in "AB"}
-    sq = {L: None for L in Ls}
-    n_rows = {"A": 0, "B": 0}
-    tot, done = sum(len(ci["items"][sd]) for sd in "AB"), 0
+    st = {pos: {"sums": {sd: {L: None for L in Ls} for sd in "AB"}, "wsums": {sd: {L: None for L in Ls} for sd in "AB"},
+                "sq": {L: None for L in Ls}, "n_rows": {"A": 0, "B": 0}} for pos in plist}
+    convs: dict[str, dict] = {"A": {}, "B": {}}
+    for pos, ci in cis.items():
+        for sd in "AB":
+            ks = (ci.get("sample") or {}).get(sd) or [0] * len(ci["items"][sd])
+            for j, ((ids, rows), i, k) in enumerate(zip(ci["items"][sd], ci["index"][sd], ks, strict=True)):
+                key = (int(i), int(k))
+                if pos in convs[sd].get(key, {}):
+                    key = (int(i), int(k), j)
+                convs[sd].setdefault(key, {})[pos] = (ids, rows, j)
+    wts = {pos: {sd: _question_weights(ci["index"][sd], per_question) for sd in "AB"} for pos, ci in cis.items()}
+    tot, done = sum(len(convs[sd]) for sd in "AB"), 0
+    n_vec = sum(len(ci["items"][sd]) for ci in cis.values() for sd in "AB")
+    keep = n_vec * len(Ls) * int(e.n_embd) * 4 <= float(os.environ.get("GNE_SEP_MAX_GB") or 4) * (1 << 30)
+    per = ({pos: {sd: {L: [None] * len(ci["items"][sd]) for L in Ls} for sd in "AB"} for pos, ci in cis.items()}
+           if keep else None)
+    sides = cis[plist[0]]["sides"]
     for sd in "AB":
-        side = ci["sides"].get(sd) if isinstance(ci["sides"], dict) else None
+        side = sides.get(sd) if isinstance(sides, dict) else None
         vecs, lora = side if isinstance(side, tuple) else (None, side)
-        for ids, rows in ci["items"][sd]:
-            e.set_cvec(e.probe_ctx(cap, need=need), vecs or None)
-            got = run_with(rd, ids, lambda nm: nm in names, lora)
-            for nm, L in names.items():
-                x = got[nm][rows].astype(np.float64)
-                v = x.mean(axis=0)                           # 会話ごとの平均を足す(会話の重みをそろえる)
-                sums[sd][L] = v if sums[sd][L] is None else sums[sd][L] + v
-                q = (x * x).sum(axis=0)
-                sq[L] = q if sq[L] is None else sq[L] + q
-            n_rows[sd] += len(rows)
+        for got_pos in convs[sd].values():
+            longest = max(got_pos.values(), key=lambda t: len(t[0]))[0]
+            runs = [(longest, [pos for pos, t in got_pos.items() if list(t[0]) == list(longest[:len(t[0])])])]
+            runs += [(t[0], [pos]) for pos, t in got_pos.items() if pos not in runs[0][1]]
+            for ids, poss in runs:
+                e.set_cvec(e.probe_ctx(cap, need=need), vecs or None)
+                got = run_with(rd, ids, lambda nm: nm in names, lora)
+                for pos in poss:
+                    _, rows, j = got_pos[pos]
+                    s_ = st[pos]
+                    for nm, L in names.items():
+                        x = got[nm][rows].astype(np.float64)
+                        v, q = x.mean(axis=0), (x * x).sum(axis=0)
+                        s_["sums"][sd][L] = v if s_["sums"][sd][L] is None else s_["sums"][sd][L] + v
+                        wv = wts[pos][sd][j] * v
+                        s_["wsums"][sd][L] = wv if s_["wsums"][sd][L] is None else s_["wsums"][sd][L] + wv
+                        if per is not None:
+                            per[pos][sd][L][j] = v.astype(np.float32)
+                        s_["sq"][L] = q if s_["sq"][L] is None else s_["sq"][L] + q
+                    s_["n_rows"][sd] += len(rows)
             done += 1
             if progress:
                 progress(done, tot, "思考あり: 方向")
         e.set_cvec(e.probe_ctx(cap, need=need), None)
-    nA, nB = len(ci["items"]["A"]), len(ci["items"]["B"])
-    D = {L: (sums["A"][L] / nA - sums["B"][L] / nB).astype(np.float32) for L in Ls}
-    mean = {L: (sums["A"][L] + sums["B"][L]) / (nA + nB) for L in Ls}
-    scale = {L: np.sqrt(np.maximum(sq[L] / max(n_rows["A"] + n_rows["B"], 1) - mean[L] ** 2, 0)).astype(np.float32) for L in Ls}
-    cr = ContrastResult(D, {}, "mean_diff", str(positions), n_rows, scale)
-    cr.skipped = ci["skipped"]
-    cr.n_items = {"A": nA, "B": nB}
-    return cr
+    out = {}
+    for pos, ci in cis.items():
+        s_ = st[pos]
+        sums, sq, n_rows = s_["sums"], s_["sq"], s_["n_rows"]
+        nA, nB = len(ci["items"]["A"]), len(ci["items"]["B"])
+        D = {L: (s_["wsums"]["A"][L] - s_["wsums"]["B"][L]).astype(np.float32) for L in Ls}
+        mean = {L: (sums["A"][L] + sums["B"][L]) / (nA + nB) for L in Ls}
+        scale = {L: np.sqrt(np.maximum(sq[L] / max(n_rows["A"] + n_rows["B"], 1) - mean[L] ** 2, 0)).astype(np.float32)
+                 for L in Ls}
+        cr = ContrastResult(D, {}, "mean_diff", str(pos), n_rows, scale)
+        cr.skipped = ci["skipped"]
+        cr.skipped_long = ci.get("skipped_long")
+        cr.n_items = {"A": nA, "B": nB}
+        if isinstance(ci.get("replies_from"), dict):
+            cr.replies_from = ci["replies_from"]
+        cr.per_question_mean = bool(per_question)
+        cr.separation = (separation_table(per[pos], D, ci["index"], per_question=per_question) if per is not None else None)
+        out[pos] = cr
+    return out if multi else out[plist[0]]
+
+
+def _auc(a: np.ndarray, b: np.ndarray) -> float | None:
+    """A 側の値が B 側の値より大きい組の割合(同じ値は半分。Mann-Whitney の AUC)。"""
+    if a.size == 0 or b.size == 0:
+        return None
+    gt = (a[:, None] > b[None, :]).sum() + 0.5 * (a[:, None] == b[None, :]).sum()
+    return float(gt / (a.size * b.size))
+
+
+def separation_table(per: dict, D: dict, index: dict, per_question: bool = False) -> list[dict]:
+    """層ごとの A/B 分離度(質問単位 leave-one-question-out 交差検証の d_cv / auc_cv / pair_cv)。"""
+    qa, qb = np.asarray(index["A"], dtype=np.int64), np.asarray(index["B"], dtype=np.int64)
+    paired = qa.size == qb.size and bool(np.array_equal(qa, qb))
+    groups = sorted(set(qa.tolist()) | set(qb.tolist()))
+    out = []
+    for L in sorted(D):
+        XA = np.stack(per["A"][L]).astype(np.float64)
+        XB = np.stack(per["B"][L]).astype(np.float64)
+        r = np.asarray(D[L], dtype=np.float64)
+        nr = float(np.linalg.norm(r))
+        row = {"layer": int(L), "d": None, "d_cv": None, "auc_cv": None, "pair_cv": None}
+        if nr > 0:
+            row["d"] = cohen_d(XA @ (r / nr), XB @ (r / nr))
+            ha, hb = np.full(len(XA), np.nan), np.full(len(XB), np.nan)
+            for g in groups:
+                ma, mb = qa == g, qb == g
+                if len(XA) - int(ma.sum()) < 1 or len(XB) - int(mb.sum()) < 1:
+                    continue
+                wa, wb = _question_weights(qa[~ma], per_question), _question_weights(qb[~mb], per_question)
+                rg = wa @ XA[~ma] - wb @ XB[~mb]
+                ng = float(np.linalg.norm(rg))
+                if ng <= 0:
+                    continue
+                ha[ma], hb[mb] = XA[ma] @ (rg / ng), XB[mb] @ (rg / ng)
+            fa, fb = ha[np.isfinite(ha)], hb[np.isfinite(hb)]
+            row["d_cv"], row["auc_cv"] = cohen_d(fa, fb), _auc(fa, fb)
+            if paired:
+                ok = np.isfinite(ha) & np.isfinite(hb)
+                row["pair_cv"] = float((ha[ok] > hb[ok]).mean()) if ok.any() else None
+        out.append(row)
+    return out
 
 
 def zero_length_layers(ds) -> list[int]:

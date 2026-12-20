@@ -415,6 +415,43 @@ def layer_summary(weights, heads: list[ProjHead], tens: dict[str, tuple[np.ndarr
     return {"proj_layers": out, **({"proj_neuron_layers": outn} if outn else {})}
 
 
+def load_lora_tensors(path: str | Path, scale: float = 1.0) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """既存の LoRA GGUF (.lora.gguf) から {テンソル名: (A, scale * B)} を読み込む(CHiPS v2 の統合・焼き込み用)。"""
+    from gguf import GGUFReader
+    r = GGUFReader(str(path))
+    raw_a: dict[str, np.ndarray] = {}
+    raw_b: dict[str, np.ndarray] = {}
+    for t in r.tensors:
+        if t.name.endswith(".lora_a"):
+            raw_a[t.name[:-7]] = np.array(t.data, dtype=np.float32, copy=True)
+        elif t.name.endswith(".lora_b"):
+            raw_b[t.name[:-7]] = np.array(t.data, dtype=np.float32, copy=True)
+    sc = np.float32(scale)
+    return {k: (raw_a[k], raw_b[k] * sc) for k in sorted(raw_a) if k in raw_b}
+
+
+def merge_lora_files(weights, entries: list[tuple[str | Path, float]], dst: str | Path, *, name: str = "chips-v2-merged") -> dict:
+    """複数ステージの LoRA GGUF [(path, scale), ...] を 1 本の LoRA GGUF に統合して書き出す。
+    重なるテンソルだけ自然にランクが増える(例: Stage 1 + Stage 2 で重なった層のみ rank-2、他は rank-1)。"""
+    from .ablate import write_lora_tensors
+    if not entries:
+        raise GneError("BAD_ARGS", "統合する LoRA が 1 つもありません")
+    parts = [load_lora_tensors(p, float(sc)) for p, sc in entries]
+    merged = merge_tensors(*parts)
+    if not merged:
+        raise GneError("BAD_ARGS", "統合する LoRA にテンソルがありません")
+    out_path = Path(dst)
+    write_lora_tensors(weights, merged, out_path, name=name)
+    ranks = {k: int(A.shape[-2]) for k, (A, _) in sorted(merged.items())}
+    return {
+        "path": str(out_path),
+        "n_tensors": len(merged),
+        "ranks": ranks,
+        "max_rank": max(ranks.values()),
+        "sources": [{"path": str(Path(p)), "scale": float(sc)} for p, sc in entries],
+    }
+
+
 def merge_tensors(*parts: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """同じテンソルの LoRA を連結して 1 つにする(B₁A₁ + B₂A₂ = [B₁ B₂][A₁; A₂])。A (…, r, in) は軸 −2、B (…, out, r) は
     軸 −1 で連結するので、専門家の 3 次元 A (E, r, in)・B (E, out, r)(CHANGE-07 の keyed)にも使える。"""

@@ -76,6 +76,7 @@ def base_replies(session, items: dict[str, list[tuple[int, list[int]]]], *, sha:
     <root>/<folder>/<model_id>/replies/<対照集合の sha>-<budget><tag>.json に覚えて使い回す(sha は側のレシピも含む。Inkling 2 は
     folder inkling、<think> の形のモデルは folder thinking と思考の量の tag)。"""
     e = session.engine
+    tag = tag + (e.base_lora_tag() if hasattr(e, "base_lora_tag") else "")
     p = session.store.root / folder / session.meta.model_id / "replies" / f"{sha}-{budget}{tag}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     cache: dict = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
@@ -203,10 +204,22 @@ def contrast_items(session, cs, positions: str, *, max_examples: int | None = No
     """対照集合の両側の、読む会話と位置。{"items": {side: [(ids, rows)]}, "index": {side: [質問の番号]}, "skipped": {side: n},
     "prompts": {side: [質問]}}。max_examples で等間隔に間引く。fmt は返事の分け方(None = Inkling 2。<think> の形のモデルは
     think.ThinkFormat。そのときは engine.thinking() の中で呼び、側の介入は control vector と LoRA の両方を当てる)。"""
+    from .replies import active as replies_active
     from .reverse import contrast_sequences
     e = session.engine
     kind, pat = parse_positions(positions)
     seqs = contrast_sequences(e, cs)
+    rf = replies_active(e)
+    if rf is not None:
+        from .replies import reply_items
+        from .think import current
+        rf.check(cs, seqs, current(e))
+        if fmt is None:
+            raise GneError("BAD_ARGS", "返事のファイル(--replies)は思考ありのとき(--thinking)だけです")
+        got = reply_items(e, cs, seqs, rf, kind, pat, fmt.split, max_examples=max_examples, n_ctx=int(e.n_ctx))
+        src = {sd: rf.source_side(sd) for sd in "AB"}
+        return {**got, "prompts": {sd: [cs.prompts(src[sd])[i] for i in got["index"][sd]] for sd in "AB"}, "kind": kind,
+                "sides": {"A": None, "B": None}, "replies_from": rf.record(), "source_side": src}
     idx = {sd: _thin(list(range(len(seqs[sd]))), max_examples) for sd in "AB"}
     if fmt is None:
         sides = side_loras(session, cs)
@@ -224,12 +237,16 @@ def contrast_items(session, cs, positions: str, *, max_examples: int | None = No
     items: dict[str, list] = {"A": [], "B": []}
     used: dict[str, list[int]] = {"A": [], "B": []}
     skipped = {"A": 0, "B": 0}
+    skipped_long = {"A": 0, "B": 0}
     for sd in "AB":
         for i in idx[sd]:
             ids, start = seqs[sd][i]
             got = rows_for(e, kind, pat, ids, start, None if replies is None else replies[sd][i], tid)
             if got is None:
                 skipped[sd] += 1
+                continue
+            if len(got[0]) > e.n_ctx:
+                skipped_long[sd] += 1
                 continue
             items[sd].append(got)
             used[sd].append(i)
@@ -238,8 +255,10 @@ def contrast_items(session, cs, positions: str, *, max_examples: int | None = No
             raise GneError("BAD_CONTRAST", f"{sd} 側で位置 {positions} を読める会話が {len(items[sd])} 個しかありません"
                                            + (f"({skipped[sd]} 個は思考の途中で長さの上限に届いた)" if skipped[sd] else ""),
                            "positions last にするか、質問を増やしてください")
-    return {"items": items, "index": used, "skipped": skipped,
+    lens = [len(ids) for sd in "AB" for ids, _ in items[sd]]
+    return {"items": items, "index": used, "skipped": skipped, "skipped_long": skipped_long,
             "prompts": {sd: [cs.prompts(sd)[i] for i in used[sd]] for sd in "AB"}, "kind": kind, "sides": sides,
+            "tokens": {"max": max(lens), "total": int(sum(lens)), "n": len(lens)},
             "replies_from": None if kind not in REPLY_KINDS else ("side_recipe" if cs.has_recipes else "unedited")}
 
 

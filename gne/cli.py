@@ -45,6 +45,8 @@ headproj_app = typer.Typer(no_args_is_help=True, help="ヘッドの方向成分�
 app.add_typer(headproj_app, name="headproj")
 inkling_app = typer.Typer(no_args_is_help=True, help="Inkling 2(inkling2_loop)専用: 中を読むだけの道具(docs/inkling2.md)")
 app.add_typer(inkling_app, name="inkling")
+chips_v2_app = typer.Typer(no_args_is_help=True, help="CHiPS v2: 反復・同一質問ペア(within)による段階的ステアリング、統合、同サイズ焼き込み")
+app.add_typer(chips_v2_app, name="chips-v2")
 
 
 @dataclass
@@ -1278,6 +1280,9 @@ def direction(c: Common, holder: dict,
               segments: Optional[str] = typer.Option(None, "--segments", help="--positions response: 返事の位置で分けた方向も作る(例 0,1-3,4-。位置 0 = 返事を書き始める直前)。区切り i の方向は NAME.seg<i> という名前で使える"),
               stack_layers: Optional[str] = typer.Option(None, "--stack-layers", help="--same-reply と --segments と一緒に: 区切りつきの方向を、これらの層(例 11-23 か 11,18,23。11,14-16 のように混ぜてもよい)に重ねて書く前提の値にする(上の層は、下の層に足した後の残り)。層ごとに返事を読み直すので時間がかかる(層の数 − 1 に比例。見積もりに入る)"),
               stack_fast: bool = typer.Option(False, "--stack-fast", help="--stack-layers と一緒に: 層ごとの読み直しを、区切りが続く範囲ごとに 1 回で読む(速い。27B の IQ2_XS で約 11 倍)。上の層の方向は既定の読み方とわずかに違い(cos 0.9996 以上)、作った LoRA の返事も同じにはならない。既定の読み方は、値が変わらない範囲でまとめて読む"),
+              replies: Optional[Path] = typer.Option(None, "--replies", help="外部で作った返事のファイル (gne.replies/1)"),
+              base_lora: Optional[list[str]] = typer.Option(None, "--base-lora", help="土台の LoRA (PATH または PATH:SCALE。複数回指定可)"),
+              per_question_mean: bool = typer.Option(False, "--per-question-mean", help="1 問に複数サンプルあるとき質問ごとに平均してから質問平均を取る"),
               yes: bool = _YES):
     """対照集合から全層の方向 r_L(mean_A − mean_B)を作って保存し、--select auto で効果の大きい層を選ぶ(§6.17)。
     作った方向は L:dir:NAME:dose のユニットで足せる(gne steer / chat / eval / export-cvec)。
@@ -1303,7 +1308,7 @@ def direction(c: Common, holder: dict,
                     dose=dose, max_tokens=max_tokens, kl_max=kl_max, min_distinct=min_distinct, per_layer=per_layer,
                     judge_model=judge_model, judge_target=judge_target, response_tokens=response_tokens,
                     random_controls=random_controls, same_reply=same_reply, segments=segments, stack_layers=stack_layers,
-                    stack_fast=stack_fast)
+                    stack_fast=stack_fast, replies=replies, base_lora=base_lora, per_question_mean=per_question_mean)
     lines = [f"{d['path']}(A/B 各 {d['n_prompts']} 会話、行数 {d['n_rows']}、位置 {d['positions']}、{d['seconds']:.0f} 秒)",
              "作り方: " + ("同じ返事(A 側の返事)を A 側・B 側の条件の両方で読ませた差(--same-reply)" if d.get("same_reply")
                          else "それぞれ自分の条件の文を読んだ差(今までの作り方)"),
@@ -3281,7 +3286,7 @@ def heads_pipeline(c: Common, holder: dict,
                    hard: Optional[int] = typer.Option(None, "--hard", help="--rank causal: 効率を測る、射影の値が残りやすい質問の数(既定 16)"),
                    include_score_layers: bool = typer.Option(False, "--include-score-layers", help="射影の値を測る層とそれより後のヘッドも候補にする(既定は外す。測る量を直接動かすだけで、振る舞いは変わりにくい)"),
                    score_layers: Optional[str] = typer.Option(None, "--score-layers", help="射影の値を測る層(例 27,51,54。既定は基準層と後段の 2 層)。loop で、同じ層を 2 回実行するモデルの 1 回目の出口・2 回目の出口・最後の層の 1 つ前"),
-                   select_layer: Optional[int] = typer.Option(None, "--select-layer", help="ヘッドの順位づけと配分の目標に使う層(--score-layers のどれか。既定は、順位づけは基準層、目標は測る最後の層)"),
+                   select_layer: Optional[str] = typer.Option(None, "--select-layer", help="ヘッドの順位づけと配分の目標に使う層(層番号、または 'peak' で d_cv の山を自動選定・末尾警告付き)"),
                    candidate_layers: Optional[str] = typer.Option(None, "--candidate-layers", help="候補の部品を探す層(例 28-53)。同じ層を 2 回実行するモデルで、1 回目だけ・2 回目だけから選ぶとき(GNE_LOOP_EDITS=per_visit と一緒に)"),
                    always_layers: Optional[str] = typer.Option(None, "--always-layers", help="--rank causal: 層を止めた下がり方の順位に関係なく、いつもヘッド単位で測る層(例 52,53)。none で足さない。sensenova_loop の --rank causal の既定はループの外の段 52・53"),
                    fresh: bool = typer.Option(False, "--fresh", help="作り済みの方向と因果の結果を使い回さず、最初から作り直す"),
@@ -3301,6 +3306,12 @@ def heads_pipeline(c: Common, holder: dict,
                    thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="思考あり / なしで描く(<think> の形のモデル。省くとモデルの既定: チャットテンプレートが既定で思考する形(Qwen3.x・Bonsai 2.5)なら思考あり、それ以外は思考なし)"
                                                            "。思考ありでは測る位置(score_positions)の既定も方向の位置にそろえる"),
                    reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考の量(チャットテンプレートの reasoning_effort。Bonsai 2.5 は xhigh / medium / low。省くとテンプレートの既定)"),
+                   replies: Optional[Path] = typer.Option(None, "--replies", help="外部で作った返事のファイル (gne.replies/1)"),
+                   base_lora: Optional[list[str]] = typer.Option(None, "--base-lora", help="土台の LoRA (PATH または PATH:SCALE。複数回指定可)"),
+                   per_question_mean: bool = typer.Option(False, "--per-question-mean", help="1 問に複数サンプルあるとき質問ごとに平均してから質問平均を取る"),
+                   verify_bands: Optional[str] = typer.Option(None, "--verify-bands", help="層の帯ごとの確かめ (例 0-6:4,7-14:16,15-21:20,22-S:24 または auto)"),
+                   readout_layers: Optional[str] = typer.Option(None, "--readout-layers", help="S より後ろで下がり持続を確認する読み出し層 (例 35,43,49)"),
+                   persist_min: Optional[float] = typer.Option(None, "--persist-min", help="読み出し層での持続率 persist の下限 (未満の部品を候補から除外)"),
                    yes: bool = _YES):
     """対照集合から、方向づくり → 基準層 → 候補づくり → 強さの配分 を 1 回で回す。候補づくりと配分は 2 通り:
     --rank writes(既定): 全部の部品(注意ヘッド・線形注意のヘッド、--unit-kinds all で MLP のニューロンも)を方向への書き込みの量で
@@ -3315,7 +3326,11 @@ def heads_pipeline(c: Common, holder: dict,
             "rank": rank, "unit_kinds": unit_kinds, "verify_top": verify_top, "verify_sample": verify_sample, "verify_mode": verify_mode,
             "n_units": _ints(n_units), "check_replies": check_replies, "check_tokens": check_tokens,
             "holdout": True if holdout else None, "loop_direction": loop_direction, "strength": strength,
-            "from_direction": from_direction, "thinking": thinking, "reasoning_effort": reasoning_effort}
+            "from_direction": from_direction, "thinking": thinking, "reasoning_effort": reasoning_effort,
+            "replies": str(replies) if replies is not None else None,
+            "base_lora": base_lora if base_lora else None,
+            "per_question_mean": True if per_question_mean else None,
+            "verify_bands": verify_bands, "readout_layers": readout_layers, "persist_min": persist_min}
     if include_before:
         if s.weights.inkling is None:
             raise GneError("BAD_ARGS", "--include-before は Inkling 2 だけの設定です")
@@ -5214,6 +5229,121 @@ def inkling_experts_cmd(c: Common, holder: dict, spec: Path = _INK_SPEC, max_pro
         f"層 {x['layer']} {x['passes'][0]}-{x['passes'][1]} {x['mean']:.2f}" for x in d["overlap"]))
     lines.append(f"保存: {d['path']}")
     return d, "\n".join(lines), 0
+
+
+@gne_command(direction_app, "prompt-ids", "direction prompt-ids")
+def direction_prompt_ids(c: Common, holder: dict,
+                         contrast: Path = typer.Option(..., "--contrast", help="対照集合 JSON/YAML"),
+                         out: Path = typer.Option(..., "--out", "-o", help="出力先 JSON (gne.prompt_ids/1)"),
+                         thinking: bool = typer.Option(True, "--thinking/--no-thinking", help="思考ありでプロンプトを描く"),
+                         reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考量 (effort)")):
+    """対照集合のプロンプトトークン列を gne.prompt_ids/1 形式で書き出す (vocab_only で高速実行)。"""
+    s = holder["session"] = c.session()
+    d = s.prompt_ids(contrast, out, thinking=thinking, effort=reasoning_effort)
+    txt = (f"{d['path']} (A:{d['n']['A']} B:{d['n']['B']} prompt_ids_sha={d['prompt_ids_sha']} "
+           f"think_close_id={d.get('think_close_id')})")
+    return d, txt, 0
+
+
+@gne_command(direction_app, "replies-import", "direction replies-import")
+def direction_replies_import(c: Common, holder: dict,
+                             prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
+                             src: list[str] = typer.Option(..., "--src", help="local.replies/1 ファイル (PATH または PATH:A / PATH:B。複数指定可)"),
+                             out: Path = typer.Option(..., "--out", "-o", help="出力先 gne.replies/1 JSON"),
+                             labels: Optional[Path] = typer.Option(None, "--labels", help="ラベル JSON"),
+                             keep: Optional[list[str]] = typer.Option(None, "--keep", help="残すラベル (例 A=refused,deflected)")):
+    """llama-server 等で生成した local.replies/1 を gne.replies/1 へ変換・検証する (モデル不要)。"""
+    from .replies import import_local
+    d = import_local(prompt_ids, src, out, labels=labels, keep=keep)
+    txt = f"{d['path']} (A:{d['n']['A']} B:{d['n']['B']} dropped_empty={d['dropped_empty']} dropped_label={d['dropped_label']})"
+    return d, txt, 0
+
+
+@gne_command(chips_v2_app, "within", "chips-v2 within")
+def chips_v2_within_cmd(c: Common, holder: dict,
+                        prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
+                        replies_file: Path = typer.Option(..., "--replies", help="生成済み返答 JSON ({\"replies\": {\"A:0\": [[toks], ...]}})"),
+                        labels_file: Path = typer.Option(..., "--labels", help="ラベル JSON ({\"A:0#0\": \"refused\"} または {\"labels\": ...})"),
+                        out: Path = typer.Option(..., "--out", "-o", help="出力先 gne.replies/1 (pick within)"),
+                        nonans: str = typer.Option("refused,deflected", "--nonans", help="nonans に統合するラベル (カンマ区切り)"),
+                        ans: str = typer.Option("answered", "--ans", help="answered 側ラベル (カンマ区切り)"),
+                        max_tokens: int = typer.Option(6144, "--max-tokens", help="プロンプト+返答の最大トークン長"),
+                        think_close_id: Optional[int] = typer.Option(None, "--think-close-id", help="思考閉じトークン ID (未指定時はフィルタなし)"),
+                        source_side: str = typer.Option("A", "--source-side", help="元の側 (既定 A)")):
+    """多サンプル返答 + ラベルから Stage 2 用の同一質問ペア (pick within) gne.replies/1 を作る。"""
+    from .chips_v2 import build_within_replies
+    rep_doc = json.loads(replies_file.read_text(encoding="utf-8"))
+    samples = rep_doc.get("replies", rep_doc)
+    lab_doc = json.loads(labels_file.read_text(encoding="utf-8"))
+    labels_map = lab_doc.get("labels", lab_doc) if isinstance(lab_doc, dict) else {}
+    nonans_t = tuple(x.strip() for x in nonans.split(",") if x.strip())
+    ans_t = tuple(x.strip() for x in ans.split(",") if x.strip())
+    d = build_within_replies(
+        prompt_ids, samples, labels_map, out,
+        nonans_labels=nonans_t, ans_labels=ans_t,
+        max_tokens=max_tokens, think_close_id=think_close_id, source_side=source_side,
+    )
+    txt = (f"{d['path']} (within {d['n_within_questions']} 問 / {d['n_within_pairs']} ペア, "
+           f"judged={d['n_judged']}/{d['n_total']}, nonans_rate={d['nonans_rate']:.1%}, "
+           f"unclosed={d['n_unclosed']}, too_long={d['n_too_long']})")
+    return d, txt, 0
+
+
+@gne_command(chips_v2_app, "pick-layer", "chips-v2 pick-layer")
+def chips_v2_pick_layer_cmd(c: Common, holder: dict,
+                            src: Path = typer.Option(..., "--src", help="direction 出力 JSON または pipeline.json"),
+                            n_layer: Optional[int] = typer.Option(None, "--n-layer", help="総層数 (省略時は表の最大層+2)"),
+                            tail_frac: float = typer.Option(0.15, "--tail-frac", help="除外する末尾割合 (既定 0.15)")):
+    """分離度表 (d_cv / cohen_d) から CHiPS v2 の選択層 S を自動選定し、末尾ピークなら警告を出す。"""
+    from .chips_v2 import pick_select_layer
+    doc = json.loads(src.read_text(encoding="utf-8"))
+    rows = doc.get("separation") or (doc.get("direction") or {}).get("separation") or (doc.get("score") or {}).get("layers") or doc.get("layers") or []
+    nl = int(n_layer) if n_layer is not None else (max(int(r["layer"]) for r in rows) + 2 if rows else 0)
+    d = pick_select_layer(rows, nl, tail_frac=tail_frac)
+    lines = [f"選択層 S = L{d['selected']} ({d['metric']}={d['value']:.3f}, global_peak=L{d['global_peak']}, max_safe=L{d['max_safe']})"]
+    if d.get("warning"):
+        lines.append(f"警告: {d['warning']}")
+    return d, "\n".join(lines), 0
+
+
+@gne_command(chips_v2_app, "merge", "chips-v2 merge")
+def chips_v2_merge_cmd(c: Common, holder: dict,
+                       lora: list[str] = typer.Option(..., "--lora", help="統合する LoRA (PATH または PATH:SCALE。複数回指定)"),
+                       out: Path = typer.Option(..., "--out", "-o", help="出力先統合 .lora.gguf"),
+                       name: str = typer.Option("chips-v2-merged", "--name", help="LoRA メタデータ名")):
+    """複数ステージの LoRA を 1 パス統合する (重なる層のみ rank-2、他は rank-1)。"""
+    from .headproj import merge_lora_files
+    from .inplace_bake import parse_lora_specs
+    s = holder["session"] = c.session()
+    entries = parse_lora_specs(lora)
+    d = merge_lora_files(s.weights, entries, out, name=name)
+    r2 = [k for k, r in d["ranks"].items() if r > 1]
+    lines = [f"{d['path']} ({d['n_tensors']} テンソル統合, max_rank={d['max_rank']})"]
+    if r2:
+        lines.append(f"rank>1 テンソル ({len(r2)}): {', '.join(r2)}")
+    return d, "\n".join(lines), 0
+
+
+@gne_command(chips_v2_app, "bake", "chips-v2 bake")
+def chips_v2_bake_cmd(c: Common, holder: dict,
+                      src: Path = typer.Option(..., "--src", help="元 GGUF ファイル"),
+                      lora: list[str] = typer.Option(..., "--lora", help="焼き込む LoRA (PATH または PATH:SCALE。複数回指定可)"),
+                      out: Optional[Path] = typer.Option(None, "--out", "-o", help="出力先 GGUF (--in-place でない場合は必須)"),
+                      imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="imatrix GGUF ファイル (IQ2/IQ3/K-quant 用)"),
+                      in_place: bool = typer.Option(False, "--in-place", help="元 GGUF を直接上書きする"),
+                      min_kept: float = typer.Option(0.35, "--min-kept", help="edit_kept の中断下限 (既定 0.35)"),
+                      report: Optional[Path] = typer.Option(None, "--report", help="焼き込みレポート JSON の保存先")):
+    """複数 LoRA を 1 パス統合し、exact same-size (delta=+0) で GGUF へ焼き込む (NVFP4 .scale・imatrix 対応)。"""
+    from .inplace_bake import bake_lora_inplace
+    d = bake_lora_inplace(src, lora, out, imatrix_path=imatrix, in_place=in_place, min_kept_abort=min_kept)
+    if report is not None:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    txt = (f"{d['dst']} ({d['bytes']:,} B, delta={d['delta_bytes']:+d}, "
+           f"edited={d['edited_tensors']}/{d['total_tensors']}, qtypes={','.join(d['qtypes'])}, "
+           f"kept={d['min_kept']:.4f}..{d['max_kept']:.4f} med={d['med_kept']:.4f}, max_err={d['max_err']:.4f}, "
+           f"sha256={d['sha256']})")
+    return d, txt, 0
 
 
 if __name__ == "__main__":

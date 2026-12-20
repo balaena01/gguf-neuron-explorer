@@ -25,7 +25,9 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -638,25 +640,188 @@ def ablate_unit_tensors(st, row: dict) -> dict:
     return {st.builder.block(L, i, "neuron")[0]: (A, (-W[:, i:i + 1]).astype(np.float32))}
 
 
-def verify_rows(rows: list[dict], top: int, sample: int = 0) -> list[dict]:
-    """確かめる部品: 点数が正の上位 top 個と、その下(top〜4·top 位)から等間隔に sample 個(順位相関を上位だけの狭い範囲で
-    測らないため。sample の部品も組の候補になる)。"""
+def file_sha256(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _check_lora_file(path: Path) -> None:
+    """LoRA のアダプタの GGUF か(ヘッダーだけ読む)。"""
+    try:
+        from gguf import GGUFReader
+        r = GGUFReader(str(path))
+
+        def val(k):
+            f = r.fields.get(k)
+            return None if f is None else bytes(f.parts[f.data[0]]).decode("utf-8", "replace")
+        gt, at = val("general.type"), val("adapter.type")
+    except Exception as e:                      # noqa: BLE001
+        raise GneError("BAD_ARGS", f"土台の LoRA {path} を GGUF として読めません({type(e).__name__}: {e})") from None
+    if gt != "adapter" or at != "lora":
+        raise GneError("BAD_ARGS", f"{path} は LoRA のアダプタではありません(general.type {gt!r}・adapter.type {at!r})",
+                       "gne headproj export などで書いた .lora.gguf を渡してください")
+
+
+def base_lora_entries(value, spec_dir: str | Path | None = None, *, check: bool = True) -> list[dict] | None:
+    """一括の base_lora(土台の LoRA)の指定 → [{"path", "scale", "sha256"}](無ければ None)。"""
+    if value in (None, "", [], {}):
+        return None
+    items = value if isinstance(value, list) else [value]
+    if all(isinstance(x, str) and x.strip().lower() in ("", "none") for x in items):
+        return None
+    out = []
+    for x in items:
+        if isinstance(x, dict):
+            unknown = sorted(set(x) - {"path", "scale", "sha256"})
+            if unknown or not x.get("path"):
+                raise GneError("BAD_ARGS", f"base_lora の項目は path と scale です({x!r})",
+                               'base_lora: [{"path": "stage1.lora.gguf", "scale": 2.0}]')
+            pth, sc = str(x["path"]), x.get("scale", 1.0)
+        elif isinstance(x, (str, Path)):
+            pth, sc = str(x), 1.0
+            head, sep, tail = pth.rpartition(":")
+            if sep and head:
+                try:
+                    sc = float(tail)
+                    pth = head
+                except ValueError:
+                    pass
+        else:
+            raise GneError("BAD_ARGS", f"base_lora は LoRA のファイル(PATH か PATH:SCALE)か {{path, scale}} の並びです({x!r})")
+        try:
+            sc = float(sc)
+        except (TypeError, ValueError):
+            raise GneError("BAD_ARGS", f"base_lora の scale は数です({sc!r})") from None
+        if not np.isfinite(sc) or sc == 0.0:
+            raise GneError("BAD_ARGS", f"base_lora の scale は 0 でない有限の数です({sc!r})")
+        rp = Path(pth).expanduser()
+        if not rp.is_absolute() and not rp.exists() and spec_dir is not None and (Path(spec_dir) / rp).exists():
+            rp = Path(spec_dir) / rp
+        rp = rp.resolve()
+        if not rp.is_file():
+            if check:
+                raise GneError("FILE_NOT_FOUND", f"土台の LoRA(base_lora)のファイル {rp} がありません")
+            out.append({"path": str(rp), "scale": sc, "sha256": None})
+            continue
+        if check:
+            _check_lora_file(rp)
+        out.append({"path": str(rp), "scale": sc, "sha256": file_sha256(rp)})
+    paths = [x["path"] for x in out]
+    if len(set(paths)) != len(paths):
+        raise GneError("BAD_ARGS", "base_lora に同じファイルが 2 回あります(倍率は 1 つの項目の scale で決めます)")
+    return out
+
+
+def base_lora_key(entries: list[dict] | None) -> list[dict] | None:
+    """設定の鍵に入れる土台の LoRA(sha256 と scale)。"""
+    if not entries:
+        return None
+    return [{"sha256": x.get("sha256"), "scale": float(x["scale"])} for x in entries]
+
+
+def parse_verify_bands(spec, S: int, verify_top: int) -> list[tuple[int, int, int]] | None:
+    """verify_bands: "LO-HI:K,…"(HI に S と書くと選ぶ層の 1 つ前まで)か auto(0〜S−1 を 4 帯に分割)。"""
+    if spec in (None, ""):
+        return None
+    S = int(S)
+    if S < 1:
+        raise GneError("BAD_ARGS", f"verify_bands: 選ぶ層 L{S} より前に部品がありません")
+    txt = str(spec).strip().lower().replace(" ", "")
+    if txt == "auto":
+        n = min(4, S)
+        edges = np.linspace(0, S, n + 1).round().astype(int)
+        k = max(1, -(-int(verify_top) // n))
+        return [(int(edges[i]), int(edges[i + 1]) - 1, k) for i in range(n) if edges[i + 1] > edges[i]]
+    out = []
+    for part in txt.split(","):
+        m = re.fullmatch(r"(\d+)-(\d+|s):(\d+)", part)
+        if not m:
+            raise GneError("BAD_ARGS", f"verify_bands の {part!r} は LO-HI:K です(例 0-19:8,20-39:40,40-S:16。または auto)")
+        lo = int(m.group(1))
+        hi = S - 1 if m.group(2) == "s" else min(int(m.group(2)), S - 1)
+        k = int(m.group(3))
+        if lo > hi or k < 1:
+            raise GneError("BAD_ARGS", f"verify_bands の {part!r}: 層 {lo}〜{hi}(選ぶ層 L{S} より前)に {k} 個は選べません")
+        out.append((lo, hi, k))
+    out.sort()
+    for (a0, a1, _), (b0, _, _) in zip(out, out[1:]):
+        if b0 <= a1:
+            raise GneError("BAD_ARGS", f"verify_bands の帯が重なっています({a0}-{a1} と {b0}-)")
+    return out
+
+
+def check_readout(spec, n_main: int) -> list[int] | None:
+    """readout_layers: "40,50,62" か [40, 50, 62](0〜n_main−2)。None・"" は None。"""
+    if spec in (None, "", []):
+        return None
+    if isinstance(spec, str):
+        try:
+            Ls = [int(x) for x in re.split(r"[,\s]+", spec.strip()) if x]
+        except ValueError as e:
+            raise GneError("BAD_ARGS", f"readout_layers は層の番号の並びです({spec!r})") from e
+    else:
+        Ls = [int(x) for x in spec]
+    bad = [L for L in Ls if not 0 <= L <= int(n_main) - 2]
+    if bad or not Ls:
+        raise GneError("BAD_ARGS", f"readout_layers は 0〜{int(n_main) - 2} です({bad or spec})")
+    return sorted(set(Ls))
+
+
+def readout_of(by_layer: dict, base_a: dict, base_b: dict, layers, S: int, *, a_key: str = "A", b_key: str = "B",
+               b_is_delta: bool = False) -> dict:
+    """読み出しの層ごとの A の下がり(介入前 − 後)と B の動き(後 − 前)。"""
+    out = {}
+    for L in layers:
+        v = by_layer.get(str(L))
+        if v is None:
+            continue
+        out[str(L)] = {"a_drop": float(base_a[L] - v[a_key]),
+                       "b_delta": float(v[b_key] if b_is_delta else v[b_key] - base_b[L])}
+    return out
+
+
+def verify_rows(rows: list[dict], top: int, sample: int = 0, *,
+                bands: list[tuple[int, int, int]] | None = None) -> list[dict]:
+    """確かめる部品: 点数が正の上位 top 個(または帯 bands ごとの上位 k 個)と、その下から等間隔に sample 個。"""
     pos = [r for r in rows if r["score"] > 0]
-    out = [dict(r, sampled=False) for r in pos[:max(1, int(top))]]
-    rest = pos[int(top):4 * int(top)]
+    k_top = max(1, int(top))
+    if bands:
+        out, picked = [], set()
+        for lo, hi, k in bands:
+            cnt = 0
+            for r in pos:
+                if cnt >= k:
+                    break
+                if lo <= int(r["layer"]) <= hi and r["label"] not in picked:
+                    out.append(dict(r, sampled=False, band=f"{lo}-{hi}"))
+                    picked.add(r["label"])
+                    cnt += 1
+        rest = [r for r in pos if r["label"] not in picked][:3 * max(1, len(out))]
+    else:
+        out = [dict(r, sampled=False) for r in pos[:k_top]]
+        rest = pos[k_top:4 * k_top]
     if sample and rest:
         idx = sorted({int(i) for i in np.linspace(0, len(rest) - 1, min(int(sample), len(rest))).round()})
         out += [dict(rest[i], sampled=True) for i in idx]
     return out
 
 
-def verify_units(session, st, rows: list[dict], *, mode: str = "proj", progress=None) -> dict:
+def verify_units(session, st, rows: list[dict], *, mode: str = "proj", readout_layers: list[int] | None = None,
+                 progress=None) -> dict:
     """上位の部品を 1 個ずつ s=1 で射影して(ablate なら出力を 0 にして)、因果スクリーニングと同じ物差しで測る。"""
     from .causal import _row_common, spearman
     if mode not in ("proj", "ablate"):
         raise GneError("BAD_ARGS", "確かめ方は proj(s=1 で射影)か ablate(出力を 0)です")
     if mode == "ablate" and any(r["kind"] in LAYER_KINDS for r in rows):
         raise GneError("BAD_ARGS", "層全体の部品(layer_attn・layer_mlp)は ablate では確かめられません(proj で確かめる)")
+    ro = [int(L) for L in (readout_layers or []) if int(L) in st.score_layers]
+    last_ro = ro[-1] if ro else None
     out = []
     for i, r in enumerate(rows):
         t0 = time.perf_counter()
@@ -664,12 +829,20 @@ def verify_units(session, st, rows: list[dict], *, mode: str = "proj", progress=
         with st.tmp.use(tens) as lora:
             got = st.measure(lora)
         m = _row_common(st, got, st.base)
-        m["gap_drop"] = m["causal"] + (m.get("b_side_delta") or 0.0)   # A と B の差の縮み = A の下がり − B の下がり
-        # 組に入れる順の鍵: A 側の下がり − B 側の動きの大きさ。B 側が A 側の向きに動く(差は縮むが、ふつうの入力が振る舞いの側へ
-        # 寄る)部品を、差の縮みだけで上に置かないため
+        m["gap_drop"] = m["causal"] + (m.get("b_side_delta") or 0.0)
         m["effect"] = m["causal"] - abs(m.get("b_side_delta") or 0.0)
+        extra: dict = {}
+        if r.get("band") is not None:
+            extra["band"] = r["band"]
+        if ro:
+            b_by = {str(L): float(got["B"][L].mean() - st.base["B"][L].mean()) for L in ro if L in got.get("B", {})}
+            extra["b_delta_by_layer"] = b_by
+            s_drop = float(m["causal"])
+            if last_ro is not None and abs(s_drop) > 1e-9:
+                ro_drop = float(st.base["A"][last_ro].mean() - got["A"][last_ro].mean())
+                extra["persist"] = ro_drop / s_drop
         out.append({**{k: r[k] for k in ("label", "layer", "index", "kind", "score", "share", "own")},
-                    "sampled": bool(r.get("sampled")), "mode": mode, **m,
+                    "sampled": bool(r.get("sampled")), "mode": mode, **m, **extra,
                     "excluded": bool((m.get("drift_orth_b") or 0) > 0.5), "seconds": time.perf_counter() - t0})
         if progress:
             progress(i + 1, len(rows), f"heads writes: 確かめ {r['label']}")
@@ -711,7 +884,8 @@ class SetScore:
 def allocate_units(session, st, verified: list[dict], *, target: float, n_units=(24, 12, 6), s_max: float = 30.0,
                    drift_max: float = 0.5, b_move_max: float = B_MOVE_MAX, name: str, direction_layer: str = "own",
                    remain_threshold: float | None = None, max_examples: int | None = None, strength: str = "per_unit",
-                   hard: int = 16, progress=None) -> dict:
+                   hard: int = 16, readout_layers: list[int] | None = None, persist_min: float | None = None,
+                   progress=None) -> dict:
     """確かめた部品で組を作る(モジュールの説明の 3)。表の形は heads allocate と同じ(n_heads = 組の部品の数の上限)。
     表とは別に、倍率を上げる前の組(採った部品を全部 s=1)を s1 に入れる。strength は s=1 の組が目標に届かないときの強さの
     決め方: per_unit(既定。部品ごとに、残りやすい質問 hard 個での効率に比例して上げる、_tune)/ uniform(全部を同じ倍率、_raise。
@@ -756,8 +930,16 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
             out["layers"] = others(got, gb)
             out["a_vals"] = [float(x) for x in got["A"]["values"][S]]
         return out
-    pool = sorted([r for r in verified if not r.get("excluded") and (r.get("effect") or 0) > 0],
+    def _persist_ok(r: dict) -> bool:
+        if persist_min is None:
+            return True
+        p = r.get("persist")
+        return p is None or float(p) >= float(persist_min)
+    pool = sorted([r for r in verified if not r.get("excluded") and (r.get("effect") or 0) > 0 and _persist_ok(r)],
                   key=lambda r: -r["effect"])
+    ro_layers = [int(L) for L in (readout_layers or []) if int(L) in st.score_layers]
+    base_a_by = {L: float(st.base["A"][L].mean()) for L in st.score_layers}
+    base_b_by = {L: float(st.base["B"][L].mean()) for L in st.score_layers}
     nmax = max(int(x) for x in n_units)
     est = len(pool) + len(n_units) * 16 + 1
 
@@ -826,7 +1008,10 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
                 "b_drift_par": par, "b_drift_orth": orth, "recipe": str(rpath),
                 "by_layer": {str(L): {"A": float(got["A"]["values"][L].mean()), "B": float(got["B"]["values"][L].mean()),
                                       "b_orth": drift(st.base["B_resid"][L], gb["B"]["resid"][L], st.scorer.r[L])[1]}
-                             for L in st.score_layers}}
+                             for L in st.score_layers},
+                **({"readout": readout_of(
+                    {str(L): {"A": float(got["A"]["values"][L].mean()), "B": float(got["B"]["values"][L].mean())} for L in st.score_layers},
+                    base_a_by, base_b_by, ro_layers, S)} if ro_layers else {})}
 
     table = []
     for n in sorted({int(x) for x in n_units}, reverse=True):
