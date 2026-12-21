@@ -196,6 +196,24 @@ class Engine:
         mp.n_gpu_layers = n_gpu_layers
         mp.vocab_only = bool(vocab_only)
         self.vocab_only = bool(vocab_only)
+        self._buft_ov = None
+        cpu_pat = os.environ.get("GNE_CPU_TENSOR_REGEX", "").strip()
+        if cpu_pat and not vocab_only and hasattr(mp, "tensor_buft_overrides"):
+            from llama_cpp._ggml import libggml
+            libggml.ggml_backend_cpu_buffer_type.restype = ctypes.c_void_p
+            libggml.ggml_backend_cpu_buffer_type.argtypes = []
+            cpu_buft = libggml.ggml_backend_cpu_buffer_type()
+            class _BuftOv(ctypes.Structure):
+                _fields_ = [("pattern", ctypes.c_char_p), ("buft", ctypes.c_void_p)]
+            pats = [p.strip().encode("utf-8") for p in cpu_pat.split(";") if p.strip()]
+            arr = (_BuftOv * (len(pats) + 1))()
+            for i, pb in enumerate(pats):
+                arr[i].pattern = pb
+                arr[i].buft = cpu_buft
+            arr[len(pats)].pattern = None
+            arr[len(pats)].buft = None
+            self._buft_ov = arr
+            mp.tensor_buft_overrides = ctypes.cast(arr, ctypes.c_void_p)
         self.model = C.llama_model_load_from_file(str(self.path).encode(), mp)
         if not self.model:
             raise RuntimeError(f"モデルを読み込めません: {self.path}")
