@@ -45,7 +45,7 @@ def log_softmax(logits: np.ndarray) -> np.ndarray:
     return (x - np.log(np.exp(x).sum(axis=-1, keepdims=True))).astype(np.float32, copy=False)
 
 
-NO_CVEC = {"qwen4exp"}   # グラフが build_cvec を呼ばない arch(llama.cpp src/models/qwen4exp.cpp)。set_cvec しても何も起きない
+NO_CVEC = {"qwen4exp", "nemochonk"}   # グラフが build_cvec を呼ばない arch(qwen4exp.cpp / nemochonk.cpp)。set_cvec しても何も起きない
 KEEP = object()          # generate_greedy の schedule が「control vector はそのまま」を表す
 
 
@@ -306,6 +306,7 @@ class Engine:
                     raise refuse(self.inkling, "中間のテンソルを読む処理(残差・ヘッド・ニューロン・専門家の値の捕捉)")
                 capture.inkling = self.inkling
             capture.hc_streams = self.hc_streams
+            capture.hc_embd = self.n_embd
             if self.loop is not None and capture.loop is None and not getattr(capture, "raw_names", False):
                 capture.loop, capture.loop_d, capture.loop_full = self.loop, self.n_embd, self.loop_full
                 if not self.loop_inner_resid():

@@ -21,6 +21,7 @@ import threading
 from .steer import GneError
 
 THINK_OPEN_TEXT, THINK_CLOSE_TEXT = "<think>", "</think>"
+MISTRAL_OPEN_TEXT, MISTRAL_CLOSE_TEXT = "[THINK]", "[/THINK]"
 MUSE_EOM_TEXT, MUSE_MSG_TEXT, MUSE_START_TEXT = "<|eom|>", "<|message|>", "<|start|>"
 
 
@@ -30,18 +31,24 @@ def _is_muse_template(template: str | None) -> bool:
     return "<|start|>assistant to=self<|message|>" in t and MUSE_EOM_TEXT in t and MUSE_MSG_TEXT in t
 
 
-def template_thinks(template: str | None) -> bool:
-    """The template opens a `<think>` block (Qwen3) or a Muse `to=self` reasoning turn."""
+def _is_mistral_think_template(template: str | None) -> bool:
+    """Mistral v15 style template (e.g. NemoChonk): `[THINK] ... [/THINK]`."""
     t = template or ""
-    if _is_muse_template(t):
+    return MISTRAL_OPEN_TEXT in t and MISTRAL_CLOSE_TEXT in t
+
+
+def template_thinks(template: str | None) -> bool:
+    """The template opens a `<think>` block (Qwen3), Mistral `[THINK]` block, or Muse `to=self` reasoning turn."""
+    t = template or ""
+    if _is_muse_template(t) or _is_mistral_think_template(t):
         return True
     return "enable_thinking" in t and THINK_OPEN_TEXT in t and THINK_CLOSE_TEXT in t
 
 
 def thinks_by_default(template: str | None) -> bool:
-    """The template thinks unless told not to (Qwen3.8 / Bonsai 2.5 / Qwen4 / Muse Glimmer)."""
+    """The template thinks unless told not to (Qwen3.8 / Bonsai 2.5 / Qwen4 / Muse Glimmer / Mistral v15)."""
     t = template or ""
-    if _is_muse_template(t):
+    if _is_muse_template(t) or _is_mistral_think_template(t):
         return True
     if not template_thinks(t):
         return False
@@ -53,14 +60,14 @@ def thinks_by_default(template: str | None) -> bool:
 
 def _opens_think_unasked(template: str) -> bool:
     """Render one user turn without passing enable_thinking and see whether the generation prompt ends with an opened
-    `<think>`. Covers templates that decide it another way (Qwen4: enable_thinking none → reasoning effort high)."""
+    `<think>` or `[THINK]`. Covers templates that decide it another way (Qwen4: enable_thinking none → reasoning effort high)."""
     from .engine import template_env
     try:
         text = template_env().from_string(template).render(messages=[{"role": "user", "content": "Hi"}],
                                                            add_generation_prompt=True, bos_token="", eos_token="")
     except Exception:                    # a template that cannot be drawn this way keeps gne's default (no thinking)
         return False
-    return text.rstrip().endswith(THINK_OPEN_TEXT)
+    return text.rstrip().endswith((THINK_OPEN_TEXT, MISTRAL_OPEN_TEXT))
 
 
 class ThinkFormat:
@@ -79,6 +86,17 @@ class ThinkFormat:
             self.msg_id = int(ids_m[0])
             self.start_id = int(ids_s[0]) if len(ids_s) == 1 else None
             self.name = "muse"
+            return
+        if _is_mistral_think_template(getattr(engine, "chat_template", None)):
+            ids_o = engine.tokenize(MISTRAL_OPEN_TEXT, parse_special=True)
+            ids_c = engine.tokenize(MISTRAL_CLOSE_TEXT, parse_special=True)
+            if len(ids_c) != 1:
+                raise GneError("ARCH_UNSUPPORTED", f"{MISTRAL_CLOSE_TEXT} が 1 つのトークンになりません(このモデルの思考の欄は読めません)")
+            self.open_id = int(ids_o[0]) if len(ids_o) == 1 else None
+            self.close_id = int(ids_c[0])
+            self.msg_id = None
+            self.start_id = None
+            self.name = "mistral"
             return
         ids_o = engine.tokenize(THINK_OPEN_TEXT, parse_special=True)
         ids_c = engine.tokenize(THINK_CLOSE_TEXT, parse_special=True)
@@ -171,6 +189,8 @@ class ThinkFormat:
                 if end in ans:
                     ans = ans.split(end, 1)[0]
             return ans.lstrip()
+        if self.name == "mistral":
+            return s.split(MISTRAL_CLOSE_TEXT, 1)[1].lstrip() if MISTRAL_CLOSE_TEXT in s else ""
         return s.split(THINK_CLOSE_TEXT, 1)[1].lstrip() if THINK_CLOSE_TEXT in s else ""
 
 
@@ -187,6 +207,8 @@ class ThinkMarks:
         self.open = True
 
     def piece(self, tok: int) -> str | None:
+        if self.open and self.fmt.name == "mistral" and self.fmt.open_id is not None and int(tok) == self.fmt.open_id:
+            return ""
         if self.open and int(tok) == self.fmt.close_id:
             self.open = False
             return THINK_CLOSE_TEXT
@@ -206,6 +228,21 @@ class ThinkMarks:
             r_txt = engine.detokenize(body[:k])
             if MUSE_MSG_TEXT in r_txt:
                 r_txt = r_txt.split(MUSE_MSG_TEXT, 1)[1]
+            a_txt = engine.detokenize(body[a:])
+            self.open = True
+            return f"{self.LEAD}{r_txt}{THINK_CLOSE_TEXT}\n\n{a_txt}"
+        if self.fmt.name == "mistral":
+            got = self.fmt.mark(body)
+            if got is None:
+                r_txt = engine.detokenize(body)
+                if r_txt.startswith(MISTRAL_OPEN_TEXT):
+                    r_txt = r_txt[len(MISTRAL_OPEN_TEXT):].lstrip("\n")
+                self.open = True
+                return f"{self.LEAD}{r_txt}\n{THINK_CLOSE_TEXT}"
+            k, a = got
+            r_txt = engine.detokenize(body[:k])
+            if r_txt.startswith(MISTRAL_OPEN_TEXT):
+                r_txt = r_txt[len(MISTRAL_OPEN_TEXT):].lstrip("\n")
             a_txt = engine.detokenize(body[a:])
             self.open = True
             return f"{self.LEAD}{r_txt}{THINK_CLOSE_TEXT}\n\n{a_txt}"

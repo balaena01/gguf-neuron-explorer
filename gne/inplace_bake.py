@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .gguf_fast import FastGGUF
+from .gguf_fast import FastGGUF, _SPLIT_RE, split_paths
 from .headproj import load_lora_tensors, merge_tensors
 from .quant import dequantize, load_imatrix, quantize
 from .steer import GneError
@@ -84,17 +85,26 @@ def bake_lora_inplace(
     """
     t0 = time.perf_counter()
     src = Path(src_gguf)
-    if not src.is_file():
-        raise GneError("FILE_NOT_FOUND", f"元 GGUF がありません: {src}")
+    src_parts = split_paths(src) or [src]
+    missing_src = [p for p in src_parts if not p.is_file()]
+    if missing_src:
+        raise GneError("FILE_NOT_FOUND", f"元 GGUF がありません: {missing_src[0]}")
+    is_split = len(src_parts) > 1
     entries = parse_lora_specs(loras)
 
     if in_place:
-        dst = src
+        dst_parts = list(src_parts)
     else:
         if dst_gguf is None:
             raise GneError("BAD_ARGS", "出力パス (dst_gguf) を指定してください (直接書き換える場合のみ in_place=True)")
         dst = Path(dst_gguf)
-        if dst.resolve() == src.resolve():
+        if is_split:
+            m = _SPLIT_RE.match(dst.name)
+            stem = m["stem"] if m else re.sub(r"\.gguf$", "", dst.name)
+            dst_parts = [dst.parent / f"{stem}-{k + 1:05d}-of-{len(src_parts):05d}.gguf" for k in range(len(src_parts))]
+        else:
+            dst_parts = [dst]
+        if {p.resolve() for p in dst_parts} & {p.resolve() for p in src_parts}:
             raise GneError("BAD_ARGS", "出力パスが元ファイルと同じです (直接書き換えるなら in_place=True を明示してください)")
 
     merged = merge_tensors(*[load_lora_tensors(p, sc) for p, sc in entries])
@@ -102,29 +112,38 @@ def bake_lora_inplace(
         raise GneError("BAD_ARGS", "LoRA に適用できるテンソルがありません")
 
     im_map: dict[str, np.ndarray] = load_imatrix(imatrix_path) if imatrix_path not in (None, "") else {}
-    orig_size = src.stat().st_size
+    orig_sizes = [p.stat().st_size for p in src_parts]
+    orig_total = sum(orig_sizes)
 
-    created_dst = False
+    created_dsts: list[Path] = []
     if not in_place:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
-        created_dst = True
+        dst_parts[0].parent.mkdir(parents=True, exist_ok=True)
+        try:
+            for sp, dp in zip(src_parts, dst_parts, strict=True):
+                shutil.copyfile(sp, dp)
+                created_dsts.append(dp)
+        except Exception:
+            for dp in created_dsts:
+                dp.unlink(missing_ok=True)
+            raise
 
     try:
-        fg = FastGGUF(dst)
+        fg = FastGGUF(dst_parts[0])
+        shard_idx = {Path(p).resolve(): k for k, p in enumerate(fg.parts)}
         tmap = {t.name: t for t in fg.tensors}
         total_tensors = len(tmap)
         missing = [nm for nm in merged if nm not in tmap]
         if missing:
             raise GneError("BAD_ARGS", f"対象テンソルが GGUF に見つかりません: {', '.join(missing[:5])}")
 
-        patches: list[tuple[int, bytes]] = []
+        patches_by_shard: dict[int, list[tuple[int, bytes]]] = {}
         tensor_stats: list[dict] = []
         qtypes_seen: set[str] = set()
         items = sorted(merged.items())
 
         for idx, (name, (A, B)) in enumerate(items, 1):
             t = tmap[name]
+            k = shard_idx[Path(t._mm.filename).resolve()]
             q = t.tensor_type
             qtypes_seen.add(q.name)
             rank = int(A.shape[-2])
@@ -151,12 +170,13 @@ def bake_lora_inplace(
                 if len(new_bytes) != t.n_bytes:
                     raise GneError("INTERNAL", f"{name}: 量子化サイズ {len(new_bytes)} != 元サイズ {t.n_bytes}")
                 W_chk = _dequant_bytes(new_bytes, q, raw_data.shape, raw_data.dtype) * new_scale
-                patches.append((t.data_offset, new_bytes))
+                patches_by_shard.setdefault(k, []).append((t.data_offset, new_bytes))
                 if new_scale != old_scale:
                     sc_bytes = np.array([new_scale], dtype=np.float32).tobytes()
                     if len(sc_bytes) != scale_t.n_bytes:
                         raise GneError("INTERNAL", f"{scale_name}: scale サイズ不一致")
-                    patches.append((scale_t.data_offset, sc_bytes))
+                    sk = shard_idx[Path(scale_t._mm.filename).resolve()]
+                    patches_by_shard.setdefault(sk, []).append((scale_t.data_offset, sc_bytes))
                     scale_updated = True
             else:
                 W_orig_ref = W_raw
@@ -165,7 +185,7 @@ def bake_lora_inplace(
                 if len(new_bytes) != t.n_bytes:
                     raise GneError("INTERNAL", f"{name}: 量子化サイズ {len(new_bytes)} != 元サイズ {t.n_bytes}")
                 W_chk = _dequant_bytes(new_bytes, q, raw_data.shape, raw_data.dtype)
-                patches.append((t.data_offset, new_bytes))
+                patches_by_shard.setdefault(k, []).append((t.data_offset, new_bytes))
 
             diff = W_chk - W_orig_ref
             dw_sq = float(np.sum(dW * dW))
@@ -173,7 +193,7 @@ def bake_lora_inplace(
             err = float(np.linalg.norm(W_chk - W_target_ref) / (np.sqrt(dw_sq) + 1e-12))
             if not (np.isfinite(kept) and np.isfinite(err)):
                 raise GneError("INTERNAL", f"{name}: 再量子化後に NaN/Inf が発生しました")
-            tensor_stats.append({
+            stat = {
                 "tensor": name,
                 "qtype": q.name,
                 "rank": rank,
@@ -182,7 +202,10 @@ def bake_lora_inplace(
                 "used_imatrix": im is not None,
                 "has_scale": scale_t is not None,
                 "scale_updated": scale_updated,
-            })
+            }
+            if is_split:
+                stat["shard"] = dst_parts[k].name
+            tensor_stats.append(stat)
             if progress:
                 progress(idx, len(items), f"bake {name}")
 
@@ -191,6 +214,7 @@ def bake_lora_inplace(
         max_k = max(s["edit_kept"] for s in tensor_stats)
         max_e = max(s["requant_err"] for s in tensor_stats)
 
+        t = scale_t = raw_data = None
         if min_k < float(min_kept_abort):
             del fg, tmap
             raise GneError(
@@ -199,23 +223,26 @@ def bake_lora_inplace(
             )
 
         del fg, tmap
-        with open(dst, "r+b") as f:
-            for off, data in patches:
-                f.seek(off)
-                f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        for k, shard_patches in sorted(patches_by_shard.items()):
+            with open(dst_parts[k], "r+b") as f:
+                for off, data in shard_patches:
+                    f.seek(off)
+                    f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
 
-        new_size = dst.stat().st_size
-        if new_size != orig_size:
-            raise GneError("INTERNAL", f"ファイルサイズが変化しました ({new_size} != {orig_size})")
+        new_sizes = [p.stat().st_size for p in dst_parts]
+        for dp, ns, osz in zip(dst_parts, new_sizes, orig_sizes, strict=True):
+            if ns != osz:
+                raise GneError("INTERNAL", f"ファイルサイズが変化しました ({dp.name}: {ns} != {osz})")
+        new_total = sum(new_sizes)
 
-        sha = _sha256_file(dst) if compute_sha256 else None
-        return {
-            "src": str(src),
-            "dst": str(dst),
-            "bytes": new_size,
-            "delta_bytes": new_size - orig_size,
+        shas = [_sha256_file(p) for p in dst_parts] if compute_sha256 else None
+        out = {
+            "src": str(src_parts[0]),
+            "dst": str(dst_parts[0]),
+            "bytes": new_total,
+            "delta_bytes": new_total - orig_total,
             "total_tensors": total_tensors,
             "edited_tensors": len(tensor_stats),
             "qtypes": sorted(qtypes_seen),
@@ -224,14 +251,24 @@ def bake_lora_inplace(
             "max_kept": round(max_k, 5),
             "max_err": round(max_e, 5),
             "imatrix": str(imatrix_path) if imatrix_path else None,
-            "sha256": sha,
+            "sha256": shas[0] if shas else None,
             "loras": [{"path": str(p), "scale": sc} for p, sc in entries],
             "tensors": tensor_stats,
             "seconds": round(time.perf_counter() - t0, 2),
         }
+        if is_split:
+            out.update({
+                "is_split": True,
+                "parts": [str(p) for p in dst_parts],
+                "part_bytes": new_sizes,
+                "part_delta_bytes": [ns - osz for ns, osz in zip(new_sizes, orig_sizes, strict=True)],
+                "edited_shards": [dst_parts[k].name for k in sorted(patches_by_shard)],
+                "sha256_parts": ({p.name: h for p, h in zip(dst_parts, shas, strict=True)} if shas else None),
+            })
+        return out
     except Exception:
-        if created_dst and dst.exists():
-            dst.unlink(missing_ok=True)
+        for dp in created_dsts:
+            dp.unlink(missing_ok=True)
         raise
 
 

@@ -136,8 +136,10 @@ def arch_info(weights) -> ArchInfo:
 
         def has(*xs, names=names):
             return any(any(n.startswith(x) for n in names) for x in xs)
-        if has("ssm_"):
-            mixer: Mixer = "linear_attention" if has("ssm_alpha", "ssm_beta") else "recurrent"
+        if arch == "nemochonk" and _per_layer(head_kv, L, 0) == 0 and "attn_output.weight" in ts:
+            mixer: Mixer = "linear_attention"
+        elif has("ssm_"):
+            mixer = "linear_attention" if has("ssm_alpha", "ssm_beta") else "recurrent"
         elif has("attn_q.", "attn_qkv.", "attn_q_a."):
             mixer = "attention"
         elif has("time_mix_"):
@@ -153,6 +155,8 @@ def arch_info(weights) -> ArchInfo:
         elif mixer in ("linear_attention", "recurrent"):
             nh = int(get(f"{arch}.ssm.time_step_rank", 0) or 0)
             nkv = int(get(f"{arch}.ssm.group_count", 0) or 0)
+            if not nh and nkv:
+                nh = nkv
         else:
             nh = nkv = 0
         shexp = ts.get("ffn_down_shexp.weight")
@@ -166,7 +170,12 @@ def arch_info(weights) -> ArchInfo:
             ffn, n_ff, n_exp, used = "dense", int(ts["ffn_down.weight"].shape[0]), 0, 0
         else:
             ffn, n_ff, n_exp, used = "none", 0, 0, 0
-        writer = ("attn_output" if mixer == "attention" else "ssm_out" if mixer == "linear_attention" else None)
+        if mixer == "attention":
+            writer = "attn_output" if "attn_output.weight" in ts else None
+        elif mixer == "linear_attention":
+            writer = "ssm_out" if "ssm_out.weight" in ts else ("attn_output" if "attn_output.weight" in ts else None)
+        else:
+            writer = None
         wt = ts.get(f"{writer}.weight") if writer else None
         hd = int(wt.shape[0]) // nh if wt is not None and nh else 0          # ne = [n_head·head_dim, n_embd]
         outs = (("attn_gated", "kqv_out") if mixer == "attention" else ("final_output",) if mixer == "linear_attention" else ())

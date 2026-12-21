@@ -37,10 +37,12 @@ from .headproj import TENSOR_KIND, WHOLE, ProjBuilder, ProjHead, heads_to_units,
 from .steer import GneError, Recipe
 
 KINDS = ("attn", "linear", "neuron")
-LAYER_KINDS = ("layer_attn", "layer_mlp")     # 層の書き込み全体(注意の出力全体・MLP の出力全体)を 1 つの部品にする(v0.8.1)
+LAYER_KINDS = ("layer_attn", "layer_mlp", "layer_shexp", "layer_latent")   # 層の書き込み全体(注意/MLP/shared expert/MoE latent 出口)
 ALL_KINDS = KINDS + LAYER_KINDS
-GROUPS = {"heads": ("attn", "linear"), "neurons": ("neuron",), "neuron": ("neuron",), "all": KINDS, "layers": LAYER_KINDS}
-UNIT_KIND = {"neuron": "neuron", "layer_attn": "attn", "layer_mlp": "ffn"}   # 行の種類 → ProjHead の kind(ほかは head)
+GROUPS = {"heads": ("attn", "linear"), "neurons": ("neuron",), "neuron": ("neuron",), "all": KINDS,
+          "layers": ("layer_attn", "layer_mlp"), "writers": LAYER_KINDS}
+UNIT_KIND = {"neuron": "neuron", "layer_attn": "attn", "layer_mlp": "ffn",
+             "layer_shexp": "shexp", "layer_latent": "latent"}   # 行の種類 → ProjHead の kind(ほかは head)
 
 
 def kind_of_layer(session, L: int) -> str:
@@ -812,6 +814,55 @@ def verify_rows(rows: list[dict], top: int, sample: int = 0, *,
     return out
 
 
+def writer_candidates(session, select_layer: int, *, kinds=LAYER_KINDS,
+                      include_heads_on: list[int] | None = None, min_layer: int = 0) -> list[dict]:
+    """L < select_layer の残差ライター候補 (layer_attn / layer_mlp / layer_shexp / layer_latent + 任意の個別ヘッド) を列挙する。
+    中間コールバック (head_out / ffn_gate_par) が不要なため、stock llama.cpp のまま `verify_units(mode="proj")` で
+    因果スクリーニングして `allocate_units` へ直接渡せる (nemochonk など向け)。"""
+    w = session.weights
+    S = int(select_layer)
+    kind_set = set(kinds)
+    head_set = {int(x) for x in (include_heads_on or [])}
+    n_main = int(getattr(w, "n_main", w.meta.n_layer))
+    rows: list[dict] = []
+    for L in range(max(0, int(min_layer)), min(S, n_main)):
+        li = w.arch.layers[L]
+        st_L = w.stored(L)
+        if "layer_attn" in kind_set and li.head_dim and li.head_writer:
+            rows.append({"label": f"{L}:attn", "layer": L, "index": -1, "kind": "layer_attn",
+                         "score": 0.0, "share": None, "own": 0.0})
+        if L in head_set and li.head_dim and li.head_writer:
+            hk = kind_of_layer(session, L)
+            for h in range(li.n_head):
+                rows.append({"label": f"{L}:H{h}", "layer": L, "index": h, "kind": hk,
+                             "score": 0.0, "share": None, "own": 0.0})
+        if "layer_mlp" in kind_set and li.ffn == "dense" and w.has_tensor(f"blk.{st_L}.ffn_down.weight"):
+            rows.append({"label": f"{L}:ffn", "layer": L, "index": -1, "kind": "layer_mlp",
+                         "score": 0.0, "share": None, "own": 0.0})
+        if "layer_shexp" in kind_set and w.has_tensor(f"blk.{st_L}.ffn_down_shexp.weight"):
+            rows.append({"label": f"{L}:shexp", "layer": L, "index": -1, "kind": "layer_shexp",
+                         "score": 0.0, "share": None, "own": 0.0})
+        if "layer_latent" in kind_set and w.has_tensor(f"blk.{st_L}.ffn_latent_up.weight"):
+            rows.append({"label": f"{L}:latent", "layer": L, "index": -1, "kind": "layer_latent",
+                         "score": 0.0, "share": None, "own": 0.0})
+    return rows
+
+
+def screen_writers_proj(session, st, *, kinds=LAYER_KINDS, include_heads_on: list[int] | None = None,
+                        min_layer: int = 0, readout_layers: list[int] | None = None, progress=None) -> dict:
+    """stock llama.cpp 互換: L < S の各残差ライターを rank-1 LoRA (s=1) で直接因果検証し、effect 降順で返す。
+    返り値の `rows` はそのまま `allocate_units(session, st, verified=res["rows"], ...)` に渡せる。"""
+    cands = writer_candidates(session, st.primary, kinds=kinds, include_heads_on=include_heads_on, min_layer=min_layer)
+    zero = set(_zero_direction_layers(st.builder, st.ds, sorted({r["layer"] for r in cands})))
+    cands = [r for r in cands if r["layer"] not in zero]
+    if not cands:
+        raise GneError("BAD_ARGS", f"層 {min_layer}〜{st.primary - 1} にスクリーニング対象の残差ライターがありません")
+    res = verify_units(session, st, cands, mode="proj", readout_layers=readout_layers, progress=progress)
+    res["rows"] = sorted(res["rows"], key=lambda r: -(r.get("effect") or 0.0))
+    res["zero_layers"] = sorted(zero)
+    return res
+
+
 def verify_units(session, st, rows: list[dict], *, mode: str = "proj", readout_layers: list[int] | None = None,
                  progress=None) -> dict:
     """上位の部品を 1 個ずつ s=1 で射影して(ablate なら出力を 0 にして)、因果スクリーニングと同じ物差しで測る。"""
@@ -993,7 +1044,8 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
         bm = float(got["B"]["values"][S].mean())
         pt = SetScore(base_a, float(b_base[S].mean()), drift_max, b_move_max).point(max(ss), float(va.mean()), bm, orth)
         def kind_of(p):
-            return {"neuron": "neuron", "attn": "layer_attn", "ffn": "layer_mlp"}.get(p.kind) or kind_of_layer(session, p.layer)
+            return {"neuron": "neuron", "attn": "layer_attn", "ffn": "layer_mlp",
+                    "shexp": "layer_shexp", "latent": "layer_latent"}.get(p.kind) or kind_of_layer(session, p.layer)
         return {"n_used": len(heads),
                 "heads": [{"layer": p.layer, "head": p.head, "kind": kind_of(p), "s": p.s,
                            **({"expert": p.expert} if p.expert is not None else {})} for p in heads],

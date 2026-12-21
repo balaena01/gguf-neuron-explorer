@@ -260,8 +260,9 @@ class Weights:
         hc = int(self.field(f"{m.arch}.hyper_connection.count", 0) or 0)
         if hc:
             out.append(f"残差が {hc} 本の流れです(hyper-connections): 残差は流れの平均で読みます")
-        if m.arch == "qwen4exp":
-            out.append("qwen4exp のグラフは control vector を読みません: add と方向の押し方は使えません。gain・射影(proj)は LoRA で動きます")
+        from .engine import NO_CVEC
+        if m.arch in NO_CVEC:
+            out.append(f"{m.arch} のグラフは control vector を読みません: add と方向の押し方は使えません。gain・射影(proj)は LoRA で動きます")
         if self.loop is not None:
             lp = self.loop
             out.append(f"層 {lp.lo1}〜{lp.lo2 - 1} を 2 回続けて実行します(実行順の層 {lp.lo2}〜{lp.hi2 - 1} は、層 {lp.lo1}〜{lp.lo2 - 1} の"
@@ -445,9 +446,18 @@ class Weights:
         """shared expert の W_down (n_embd, n_ff_shexp)。"""
         self._internal("専門家の重みを読む処理")
         from .steer import GneError
-        name = f"blk.{L}.ffn_down_shexp.weight"
+        name = f"blk.{self.stored(L)}.ffn_down_shexp.weight"
         if not self.has_tensor(name):
             raise GneError("BAD_RECIPE", f"層 {L} に shared expert はありません")
+        return tensor_to_f32(self.tensor(name))
+
+    def latent_up(self, L: int) -> np.ndarray:
+        """MoE latent bottleneck 出口の W_latent_up (n_embd, n_latent)(nemochonk)。"""
+        self._internal("専門家の重みを読む処理")
+        from .steer import GneError
+        name = f"blk.{self.stored(L)}.ffn_latent_up.weight"
+        if not self.has_tensor(name):
+            raise GneError("BAD_RECIPE", f"層 {L} に ffn_latent_up はありません")
         return tensor_to_f32(self.tensor(name))
 
     def shexp_up(self, L: int) -> np.ndarray:

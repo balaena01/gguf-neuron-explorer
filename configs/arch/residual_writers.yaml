@@ -5,7 +5,7 @@ checked_llama_cpp: "0c1e570 (2026-10-01、llama-cpp-python 0.3.36 同梱)。lfm2
 # 層ごとに、ここに挙げたテンソルのうち GGUF にあるものをライターとみなす(numpy 形状 (n_embd, in) の軸 0 を射影する)
 # shortconv.out_proj: LFM2・LFM3 の畳み込みの層の書き込み行列(src/models/lfm-base.cpp の build_lfm_shortconv の最後で
 # build_lora_mm(shortconv.out_proj, c ⊙ conv))。v0.9.0 で足した(それまでは畳み込みの層の書き込みが射影消去の対象外だった)
-candidates: [attn_output, ssm_out, shortconv.out_proj, ffn_down]
+candidates: [attn_output, ssm_out, shortconv.out_proj, ffn_down, ffn_latent_up]
 
 # グラフを読んで確かめた arch。
 #   qwen35: full attention の層は attn_output(build_attn の後 build_lora_mm(wo))、線形注意の層は ssm_out
@@ -21,7 +21,11 @@ candidates: [attn_output, ssm_out, shortconv.out_proj, ffn_down]
 #           build_lora_mm(wo))、畳み込みの層は shortconv.out_proj、FFN は ffn_down(lfm2moe の MoE の層は ffn_down_exps)。
 #           lfm3 は出力のあとに正規化がある(output_norm の表)
 #   gemma3: build_attn の build_lora_mm(wo) と build_ffn の ffn_down。どちらも出力のあとに正規化がある(output_norm の表)
-verified: [qwen35, qwen3, llama, qwen4exp, sensenova_loop, lfm2, lfm2moe, lfm3, gemma3]
+#   nemochonk: 8 層の MQA attention と 32 層の GDP 線形注意がどちらも attn_output(build_lora_mm(wo))、
+#              4 層の dense FFN が ffn_down、28 層の Latent Shortcut MoE が ffn_down_shexp と ffn_latent_up
+#              (512 個の MXFP4 専門家のボトルネック出口、build_lora_mm(ffn_latent_up))。3 本の hyper-connections(static F32)、
+#              pre-norm のみ(post-norm なし)。build_cvec は呼ばない(NO_CVEC)
+verified: [qwen35, qwen3, llama, qwen4exp, sensenova_loop, lfm2, lfm2moe, lfm3, gemma3, nemochonk]
 
 # ライターの出力が norm を通ってから残差に足される arch(post-norm)。射影は厳密には保たれないので近似として警告する
 post_norm: [gemma2, gemma3, gemma3n, gemma4, gemma-embedding, olmo2, glm4, exaone4, grok, plamo2, plamo3, afmoe, muse-glimmer]

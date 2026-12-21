@@ -60,8 +60,8 @@ class ProjHead:
         return (self.layer, self.head, self.kind if self.expert is None else f"neuron@E{self.expert}")
 
 
-WHOLE = ("attn", "ffn")                          # 層の書き込み全体の射影(v0.8.1)
-TENSOR_KIND = {"head": "head", "attn": "head", "neuron": "neuron", "ffn": "neuron"}   # 書き込む行列(ヘッドと同じ / ニューロンと同じ)
+WHOLE = ("attn", "ffn", "shexp", "latent")       # 層の書き込み全体の射影(v0.8.1 + MoE shared/latent exit)
+TENSOR_KIND = {"head": "head", "attn": "head", "neuron": "neuron", "ffn": "neuron", "shexp": "shexp", "latent": "latent"}
 
 
 def proj_heads(recipe: Recipe) -> list[ProjHead]:
@@ -225,7 +225,8 @@ class ProjBuilder:
         self.keep_w = keep_w
 
     def W(self, L: int, kind: str = "head") -> np.ndarray:
-        """層 L の、残差に書き込む重み行列 (n_embd, n_in)。head は attn_output / ssm_out、neuron は ffn_down。"""
+        """層 L の、残差に書き込む重み行列 (n_embd, n_in)。head は attn_output / ssm_out、neuron は ffn_down、
+        shexp は ffn_down_shexp、latent は ffn_latent_up。"""
         kind = TENSOR_KIND.get(kind, kind)
         key = (L, kind)
         if key not in self._w:
@@ -234,12 +235,16 @@ class ProjBuilder:
             if kind == "neuron":
                 neuron_layer_ok(self.weights, L, allow_post_norm=self.correction)
                 self._w[key] = self.weights.down_matrix(L)
+            elif kind == "shexp":
+                self._w[key] = self.weights.shexp_down(L)
+            elif kind == "latent":
+                self._w[key] = self.weights.latent_up(L)
             else:
                 self._w[key] = self.weights.head_writer_matrix(L)
         return self._w[key]
 
     def block(self, L: int, p_or_index, kind: str = "head") -> tuple[str, int, int]:
-        """(書き込む行列の名前, 列の範囲 [lo, hi))。ニューロンは ffn_down の 1 列、層全体(attn・ffn)は行列の全部の列。"""
+        """(書き込む行列の名前, 列の範囲 [lo, hi))。ニューロンは ffn_down の 1 列、層全体(attn・ffn・shexp・latent)は全列。"""
         idx = p_or_index.head if isinstance(p_or_index, ProjHead) else int(p_or_index)
         if kind == "attn":
             name, _, _ = self.weights.head_block(L, 0)
@@ -248,6 +253,12 @@ class ProjBuilder:
         if kind == "ffn":
             neuron_layer_ok(self.weights, L, allow_post_norm=self.correction)
             return f"blk.{L}.ffn_down.weight", 0, self.weights.meta.n_ff_at(self.weights.stored(L))
+        if kind == "shexp":
+            name = f"blk.{self.weights.stored(L)}.ffn_down_shexp.weight"
+            return name, 0, int(self.weights.tensor(name).shape[0])
+        if kind == "latent":
+            name = f"blk.{self.weights.stored(L)}.ffn_latent_up.weight"
+            return name, 0, int(self.weights.tensor(name).shape[0])
         if kind == "neuron":
             n_ff = self.weights.meta.n_ff_at(self.weights.stored(L))
             if not 0 <= idx < n_ff:
@@ -393,12 +404,19 @@ def export_proj_lora(weights, recipe: Recipe, path: str | Path, directions: DirS
 
 
 def layer_summary(weights, heads: list[ProjHead], tens: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict:
-    """層ごとのヘッドと階数(1 に畳めたか)。ニューロンのユニットは proj_neuron_layers に分けて出す(ヘッドだけなら今までと同じ)。"""
+    """層ごとのヘッドと階数(1 に畳めたか)。ニューロンは proj_neuron_layers、MoE 出口(shexp/latent)は proj_moe_layers に分けて出す。"""
     by: dict[int, list[ProjHead]] = defaultdict(list)
     byn: dict[int, list[ProjHead]] = defaultdict(list)
+    bym: dict[int, list[ProjHead]] = defaultdict(list)
     for p in heads:
-        (byn if TENSOR_KIND.get(p.kind) == "neuron" else by)[p.layer].append(p)
-    out, outn = {}, {}
+        tk = TENSOR_KIND.get(p.kind)
+        if tk == "neuron":
+            byn[p.layer].append(p)
+        elif tk in ("shexp", "latent"):
+            bym[p.layer].append(p)
+        else:
+            by[p.layer].append(p)
+    out, outn, outm = {}, {}, {}
     from .loop import stored_tensor_name
     for L, ps in sorted(by.items()):
         name = stored_tensor_name(weights, weights.head_block(L, 0)[0])
@@ -412,7 +430,18 @@ def layer_summary(weights, heads: list[ProjHead], tens: dict[str, tuple[np.ndarr
         outn[str(L)] = {"neurons": [[p.head, p.s, p.direction] for p in ps if p.kind == "neuron"], "rank": rank,
                         "directions": sorted({p.direction for p in ps}), "folded": rank == 1,
                         **({"whole": [[p.s, p.direction] for p in ps if p.kind == "ffn"]} if any(p.kind == "ffn" for p in ps) else {})}
-    return {"proj_layers": out, **({"proj_neuron_layers": outn} if outn else {})}
+    for L, ps in sorted(bym.items()):
+        recs = {}
+        for wk, tname in (("shexp", f"blk.{L}.ffn_down_shexp.weight"), ("latent", f"blk.{L}.ffn_latent_up.weight")):
+            sub = [p for p in ps if p.kind == wk]
+            if sub:
+                sn = stored_tensor_name(weights, tname)
+                rk = int(tens[sn][1].shape[1]) if sn in tens else 0
+                recs[wk] = {"whole": [[p.s, p.direction] for p in sub], "rank": rk,
+                            "directions": sorted({p.direction for p in sub}), "folded": rk == 1}
+        outm[str(L)] = recs
+    return {"proj_layers": out, **({"proj_neuron_layers": outn} if outn else {}),
+            **({"proj_moe_layers": outm} if outm else {})}
 
 
 def load_lora_tensors(path: str | Path, scale: float = 1.0) -> dict[str, tuple[np.ndarray, np.ndarray]]:

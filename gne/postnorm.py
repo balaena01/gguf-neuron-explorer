@@ -319,14 +319,14 @@ def writer_sums_vresult(session):
 # s=2 は折り返し(大きさが変わらない)なので成分はちょうど反対。ほかの s では rms が変わるので比例せず、s を上げると頭打ちになる。
 
 SIDE_RATIO_WARN = 3.0     # 補正で残差が r̂ 以外へ動く量 ÷ r̂ に沿って動く量 がこれを超える層は警告する(LFM3・Gemma 3 で測った値で置いた)
-KIND_SIDE = {"head": "mixer", "attn": "mixer", "linear": "mixer", "neuron": "ffn", "ffn": "ffn"}
+KIND_SIDE = {"head": "mixer", "attn": "mixer", "linear": "mixer", "neuron": "ffn", "ffn": "ffn", "shexp": "ffn", "latent": "ffn"}
 
 
 def writer_side(name_or_kind: str) -> str:
     """書き込み行列の名前か proj の種類 → mixer / ffn。"""
     if name_or_kind in KIND_SIDE:
         return KIND_SIDE[name_or_kind]
-    return "ffn" if ".ffn_down" in name_or_kind else "mixer"
+    return "ffn" if (".ffn_down" in name_or_kind or ".ffn_latent_up" in name_or_kind) else "mixer"
 
 
 def corrected_dir(weights, L: int, r: np.ndarray, side: str, *, correction: bool = True) -> np.ndarray:

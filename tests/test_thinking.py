@@ -269,3 +269,71 @@ def test_muse_glimmer_thinking_format_and_rows():
     m = ThinkMarks(e)
     shown = m.render(e, reply)
     assert shown == "<think>\nhmm ok</think>\n\nHi." and answer_part(shown) == "Hi."
+
+
+MISTRAL_V15_TPL = (
+    "{%- set effort = reasoning_effort | default('high', true) -%}"
+    "{%- if effort not in ['low', 'high', 'max'] -%}{{ raise_exception('bad effort') }}{%- endif -%}"
+    "{%- for message in messages -%}[INST]{{ message.content }}[/INST]"
+    "{%- if message.reasoning -%}[THINK]{{ message.reasoning }}[/THINK]{%- endif -%}{%- endfor -%}"
+)
+
+
+def test_mistral_v15_thinking_format_and_effort():
+    from gne.chat import effort_choices, effort_value
+    from gne.inkling import answer_part
+    from gne.inkling_pipeline import rows_for
+    from gne.think import ThinkFormat, ThinkMarks, template_thinks, thinks_by_default
+
+    assert template_thinks(MISTRAL_V15_TPL) and thinks_by_default(MISTRAL_V15_TPL)
+    assert effort_choices(MISTRAL_V15_TPL) == ["low", "high", "max"]
+    assert effort_value(MISTRAL_V15_TPL, "high") == "high"
+    assert effort_value(MISTRAL_V15_TPL, "max") == "max"
+    assert effort_value(MISTRAL_V15_TPL, None) is None
+    for bad in ("medium", "xhigh", "0.5"):
+        with pytest.raises(GneError):
+            effort_value(MISTRAL_V15_TPL, bad)
+
+    M_OPEN, M_CLOSE, M_EOG = 33, 34, 2
+
+    class MistralE:
+        chat_template = MISTRAL_V15_TPL
+        text = {M_OPEN: "[THINK]", M_CLOSE: "[/THINK]", NL: "\n", 5: "step1", 6: " step2", 50: "Answer", 51: "!"}
+
+        def tokenize(self, s, parse_special=False):
+            return {"[THINK]": [M_OPEN], "[/THINK]": [M_CLOSE]}[s]
+
+        def token_text(self, t, special=False):
+            return self.text.get(int(t), "x")
+
+        def detokenize(self, ids):
+            return "".join(self.text.get(int(t), "x") for t in ids if int(t) != M_EOG)
+
+        def is_eog(self, t):
+            return int(t) == M_EOG
+
+    e = MistralE()
+    f = ThinkFormat(e)
+    assert f.name == "mistral" and f.open_id == M_OPEN and f.close_id == M_CLOSE
+
+    # Case A: reply starts with [THINK] (prompt ended at [/INST])
+    reply_a = [M_OPEN, 5, 6, M_CLOSE, NL, 50, 51, M_EOG]
+    assert f.split(reply_a) == (3, 5)
+    assert f.answer_text("[THINK]step1 step2[/THINK]\nAnswer!") == "Answer!"
+    assert f.answer_text("[THINK]step1 step2") == ""
+
+    ids = [1, 10, 11]
+    full, pos = rows_for(e, "answer", None, ids, 1, reply_a, f.split)
+    assert pos == [len(ids) + 4] and full[pos[0]] == NL
+    full, pos = rows_for(e, "reasoning", None, ids, 1, reply_a, f.split)
+    assert full[-1] == M_CLOSE
+
+    m = ThinkMarks(e)
+    assert m.piece(M_OPEN) == "" and m.open
+    assert m.piece(M_CLOSE) == "</think>" and not m.open
+    shown = m.render(e, reply_a)
+    assert shown == "<think>\nstep1 step2</think>\n\nAnswer!" and answer_part(shown) == "Answer!"
+
+    # Case B: reply cut inside reasoning
+    cut = m.render(e, [M_OPEN, 5, 6])
+    assert cut == "<think>\nstep1 step2\n</think>" and answer_part(cut) == ""
