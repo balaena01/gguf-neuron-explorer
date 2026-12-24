@@ -2085,7 +2085,7 @@ class Session:
                 raise GneError("BAD_ARGS", "思考ありの返事の位置では same_reply・segments・stack_layers はまだ使えません")
         elif positions not in ("last", "all", "assistant", "response"):
             raise GneError("BAD_ARGS", "positions は last / all / assistant / response です"
-                           + ("(answer・reasoning・after:<正規表現> は思考ありのとき)" if is_reply_position(positions) else ""))
+                           + ("(answer・reasoning・reasoning_head:<N>・after:<正規表現> は思考ありのとき)" if is_reply_position(positions) else ""))
         t0 = time.perf_counter()
         cs, val = load_contrast(contrast)
         name = name or cs.name

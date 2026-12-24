@@ -313,9 +313,20 @@ def current(engine) -> tuple[bool, object]:
 REPLY_POSITIONS = ("answer", "response", "reasoning")
 
 
+def parse_reasoning_head(positions) -> int | None:
+    """`reasoning_head:<N>` (N >= 1 の整数) から N を取り出す。該当しなければ None。"""
+    s = str(positions or "").strip()
+    if not s.startswith("reasoning_head:"):
+        return None
+    arg = s[len("reasoning_head:"):].strip()
+    if arg.isdigit() and int(arg) >= 1:
+        return int(arg)
+    return None
+
+
 def is_reply_position(positions) -> bool:
-    s = str(positions or "")
-    return s in REPLY_POSITIONS or s.startswith("after:")
+    s = str(positions or "").strip()
+    return s in REPLY_POSITIONS or s.startswith("after:") or s.startswith("reasoning_head:")
 
 
 KNOWN_POSITIONS = ("last", "all", "assistant") + REPLY_POSITIONS
@@ -328,7 +339,10 @@ def split_positions(positions) -> list[str]:
         return [str(x).strip() for x in positions if str(x).strip()] or ["last"]
     s = str(positions if positions not in (None, "") else "last").strip()
     parts = [x.strip() for x in s.split(",")]
-    if len(parts) > 1 and all(x in KNOWN_POSITIONS or (x.startswith("after:") and len(x) > 6) for x in parts):
+    if len(parts) > 1 and all(
+        x in KNOWN_POSITIONS or (x.startswith("after:") and len(x) > 6) or parse_reasoning_head(x) is not None
+        for x in parts
+    ):
         return parts
     return [s]
 

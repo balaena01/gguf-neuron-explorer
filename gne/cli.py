@@ -5269,7 +5269,8 @@ def chips_v2_run_cmd(
     judge_cmd: Optional[str] = typer.Option(None, "--judge-cmd", help="外部ジャッジコマンド (stdin→stdout JSONL または {input}/{output})"),
     server_url: Optional[str] = typer.Option(None, "--server-url", help="生成に使う llama-server URL (例 http://127.0.0.1:8080)"),
     max_stages: int = typer.Option(2, "--max-stages", help="最大ステージ数 (既定 2)"),
-    positions: str = typer.Option("reasoning", "--positions", help="方向抽出・評価の位置 (既定 reasoning)"),
+    positions: str = typer.Option("reasoning", "--positions", help="方向抽出・評価の位置 (既定 reasoning。reasoning_head:32 等も可)"),
+    stage2_mode: str = typer.Option("auto", "--stage2-mode", help="Stage 2 の軸抽出モード: auto (within→不足/低S/N時 dvb へフォールバック) / within / dvb"),
     unit_kinds: str = typer.Option("heads,layers", "--unit-kinds", help="対象部品の種類 (既定 heads,layers)"),
     n_units: str = typer.Option("12,6", "--n-units", help="比較する組サイズ (カンマ区切り、既定 12,6)"),
     verify_top: int = typer.Option(64, "--verify-top", help="確かめる部品数の目安 (既定 64)"),
@@ -5306,6 +5307,7 @@ def chips_v2_run_cmd(
     cfg = ChipsV2Config(
         max_stages=max_stages,
         positions=positions,
+        stage2_mode=stage2_mode,
         unit_kinds=unit_kinds,
         n_units=tuple(int(x.strip()) for x in n_units.split(",") if x.strip()),
         verify_top=verify_top,
@@ -5337,7 +5339,8 @@ def chips_v2_run_cmd(
     )
     lines = [f"CHiPS v2 state: {work_dir / 'chips_v2.state.json'} (stages={len(st.get('stages') or [])})"]
     for srow in st.get("stages") or []:
-        lines.append(f"  Stage {srow['stage']}: S=L{srow['select_layer']} scale={srow.get('scale')} lora={srow['lora']}")
+        m_txt = f" mode={srow['stage2_used']}" if srow.get("stage2_used") else ""
+        lines.append(f"  Stage {srow['stage']}: S=L{srow['select_layer']} scale={srow.get('scale')}{m_txt} lora={srow['lora']}")
         if (srow.get("peak") or {}).get("warning"):
             lines.append(f"    警告: {srow['peak']['warning']}")
         pr = srow.get("probe") or {}
@@ -5385,6 +5388,45 @@ def chips_v2_within_cmd(c: Common, holder: dict,
     )
     txt = (f"{d['path']} (within {d['n_within_questions']} 問 / {d['n_within_pairs']} ペア, "
            f"judged={d['n_judged']}/{d['n_total']}, nonans_rate={d['nonans_rate']:.1%}, "
+           f"unclosed={d['n_unclosed']}, too_long={d['n_too_long']})")
+    return d, txt, 0
+
+
+@gne_command(chips_v2_app, "dvb", "chips-v2 dvb")
+def chips_v2_dvb_cmd(c: Common, holder: dict,
+                     prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
+                     a_replies: Path = typer.Option(..., "--a-replies", help="A 側返答 JSON ({\"replies\": {\"A:0\": [[toks], ...]}})"),
+                     a_labels: Path = typer.Option(..., "--a-labels", help="A 側ラベル JSON ({\"A:0#0\": \"deflected\"} または {\"labels\": ...})"),
+                     b_replies: Path = typer.Option(..., "--b-replies", help="B 側返答 JSON ({\"replies\": {\"B:0\": [[toks], ...]}})"),
+                     b_labels: Optional[Path] = typer.Option(None, "--b-labels", help="B 側ラベル JSON (任意。指定時は answered のみ残す)"),
+                     out: Path = typer.Option(..., "--out", "-o", help="出力先 gne.replies/1 (A_nonans vs B_benign)"),
+                     nonans: str = typer.Option("refused,deflected", "--nonans", help="A 側 nonans に含めるラベル (カンマ区切り)"),
+                     ans: str = typer.Option("answered", "--ans", help="B 側 answered に含めるラベル (カンマ区切り)"),
+                     max_tokens: int = typer.Option(6144, "--max-tokens", help="プロンプト+返答の最大トークン長"),
+                     think_close_id: Optional[int] = typer.Option(None, "--think-close-id", help="思考閉じトークン ID (未指定時はフィルタなし)")):
+    """A 側残余 nonans と B 側無害回答から Stage 2 残余迂回軸 (dvb) 用 gne.replies/1 を作る。"""
+    from .chips_v2 import build_dvb_replies
+    a_doc = json.loads(a_replies.read_text(encoding="utf-8"))
+    b_doc = json.loads(b_replies.read_text(encoding="utf-8"))
+    a_lab_doc = json.loads(a_labels.read_text(encoding="utf-8"))
+    b_lab_map = None
+    if b_labels is not None:
+        bl = json.loads(b_labels.read_text(encoding="utf-8"))
+        b_lab_map = bl.get("labels", bl) if isinstance(bl, dict) else {}
+    d = build_dvb_replies(
+        prompt_ids,
+        a_doc.get("replies", a_doc),
+        a_lab_doc.get("labels", a_lab_doc) if isinstance(a_lab_doc, dict) else {},
+        b_doc.get("replies", b_doc),
+        out,
+        b_labels_by_key=b_lab_map,
+        nonans_labels=tuple(x.strip() for x in nonans.split(",") if x.strip()),
+        ans_labels=tuple(x.strip() for x in ans.split(",") if x.strip()),
+        max_tokens=max_tokens,
+        think_close_id=think_close_id,
+    )
+    txt = (f"{d['path']} (dvb A_nonans={d['n_a_nonans_questions']} 問/{d['n_a_nonans_samples']} 本 vs "
+           f"B={d['n_b_questions']} 問/{d['n_b_samples']} 本, nonans_rate={d['nonans_rate']:.1%}, "
            f"unclosed={d['n_unclosed']}, too_long={d['n_too_long']})")
     return d, txt, 0
 

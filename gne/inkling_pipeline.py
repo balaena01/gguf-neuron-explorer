@@ -29,7 +29,7 @@ from .steer import GneError
 OUT = 48                        # 方向・測る点の番号: 最後に混ぜた出力(段 0〜47 の後)
 GATE = "after"
 POSITIONS = ("last", "answer", "response", "reasoning", "all", "assistant")
-REPLY_KINDS = ("answer", "response", "reasoning", "after")
+REPLY_KINDS = ("answer", "response", "reasoning", "reasoning_head", "after")
 REASON_TOKENS = 1024            # 返事を作るときの長さの上限(思考 + 答えの始まり)
 ANSWER_TOKENS = 96              # response・after で読む答えのトークンの上限(ほかのモデルの --response-tokens と同じ)
 RANK_ROWS = 16                  # 書き込みの順位づけで 1 つの会話から読む位置の上限(等間隔に間引く)
@@ -42,7 +42,8 @@ UNIT_NOTE = "層 6〜17 の重みは 3 回の繰り返しで共有なので、�
 # --- 位置 ------------------------------------------------------------------------------------------------------------
 
 def parse_positions(spec) -> tuple[str, str | None]:
-    """positions の書き方 → (種類, 正規表現)。"""
+    """positions の書き方 → (種類, パラメータ)。
+    after:<正規表現> は ("after", pat)、reasoning_head:<N> は ("reasoning_head", str(N))。"""
     s = "last" if spec in (None, "") else str(spec).strip()
     if s.startswith("after:"):
         pat = s[len("after:"):]
@@ -55,8 +56,13 @@ def parse_positions(spec) -> tuple[str, str | None]:
         if rx.fullmatch(""):
             raise GneError("BAD_ARGS", f"positions {s!r} の正規表現が空の文字列に一致します(位置が決まりません)")
         return "after", pat
+    if s.startswith("reasoning_head:"):
+        arg = s[len("reasoning_head:"):].strip()
+        if not arg.isdigit() or int(arg) < 1:
+            raise GneError("BAD_ARGS", f"positions {s!r} のトークン数は 1 以上の整数です (例 reasoning_head:32)")
+        return "reasoning_head", str(int(arg))
     if s not in POSITIONS:
-        raise GneError("BAD_ARGS", f"Inkling 2 の positions は {' / '.join(POSITIONS)} / after:<正規表現> です({s!r})", POSITION_NOTE)
+        raise GneError("BAD_ARGS", f"Inkling 2 の positions は {' / '.join(POSITIONS)} / reasoning_head:<N> / after:<正規表現> です({s!r})", POSITION_NOTE)
     return s, None
 
 
@@ -176,6 +182,13 @@ def rows_for(engine, kind: str, pattern: str | None, ids: list[int], start: int,
         split = _ink_split(engine, split)
     r = _strip_eog(engine, reply or [])
     sp = split(r)
+    if kind == "reasoning_head":                             # 思考の冒頭 N トークン (</think> が無い打ち切り返事でも利用可能)
+        n_head = int(pattern)
+        r_end = sp[0] if sp is not None else len(r)
+        take = min(r_end, n_head)
+        if take < 1:
+            return None
+        return ids + r[:take], list(range(P - 1, P - 1 + take))
     if sp is None:
         return None
     k, a = sp

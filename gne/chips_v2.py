@@ -398,6 +398,140 @@ def build_within_replies(
     }
 
 
+def build_dvb_replies(
+    prompt_ids_path: str | Path,
+    a_samples_by_key: dict[str, list[list[int]]],
+    a_labels_by_key: dict[str, str | list[str | None]],
+    b_samples_by_key: dict[str, list[list[int]]],
+    out_path: str | Path,
+    *,
+    b_labels_by_key: dict[str, str | list[str | None]] | None = None,
+    nonans_labels: tuple[str, ...] = ("refused", "deflected"),
+    ans_labels: tuple[str, ...] = ("answered",),
+    max_tokens: int = 6144,
+    think_close_id: int | None = None,
+    sampling: dict | None = None,
+) -> dict:
+    """Stage 2 残余迂回軸 (`dvb`: A_nonans vs B_benign) 用の `gne.replies/1` を作る。
+
+    - Stage 1 適用後も残った A 側 `nonans` (`refused` / `deflected`) を A 側に入れ、無害 B 側回答を B 側に入れる。
+    - `pick` ブロックを持たない通常の 2 側 `gne.replies/1` として出力するため、`RepliesFile` でそのまま読める。
+    - `within` ペアが少ない / `d_cv` が弱い場合の高 S/N 代替軸として機能する。
+    """
+    ids_doc = json.loads(Path(prompt_ids_path).read_text(encoding="utf-8"))
+    if ids_doc.get("format") != FORMAT_IDS:
+        raise GneError("BAD_ARGS", f"{prompt_ids_path} は {FORMAT_IDS} ではありません")
+    prompt_ids = ids_doc["prompt_ids"]
+    nonans_set = {str(x).strip() for x in nonans_labels if str(x).strip()}
+    ans_set = {str(x).strip() for x in ans_labels if str(x).strip()}
+    if not nonans_set or not ans_set or (nonans_set & ans_set):
+        raise GneError("BAD_ARGS", f"nonans_labels ({nonans_set}) と ans_labels ({ans_set}) が不正か重複しています")
+
+    def _lookup(lab_map, key: str, k: int):
+        v = lab_map.get(f"{key}#{k}")
+        if v is None and key in lab_map:
+            raw = lab_map[key]
+            v = raw[k] if isinstance(raw, list) and k < len(raw) else (raw if isinstance(raw, str) else None)
+        return None if v is None else str(v).strip()
+
+    out_replies: dict[str, list[list[int]]] = {}
+    out_labels: dict[str, list[str]] = {}
+    raw_counts: dict[str, int] = {}
+    n_a_total = n_a_judged = n_a_nonans_q = n_a_nonans_s = 0
+    n_b_total = n_b_q = n_b_s = 0
+    n_unclosed = n_too_long = 0
+
+    for key in sorted(a_samples_by_key):
+        if not key.startswith("A:") or key not in prompt_ids:
+            continue
+        p_len = len(prompt_ids[key])
+        kept_seqs: list[list[int]] = []
+        kept_labs: list[str] = []
+        for k, toks in enumerate(a_samples_by_key[key]):
+            n_a_total += 1
+            lab_s = _lookup(a_labels_by_key, key, k)
+            if lab_s is None:
+                continue
+            n_a_judged += 1
+            raw_counts[lab_s] = raw_counts.get(lab_s, 0) + 1
+            if lab_s not in nonans_set:
+                continue
+            if not toks:
+                continue
+            if think_close_id is not None and int(think_close_id) not in toks:
+                n_unclosed += 1
+                continue
+            if p_len + len(toks) > int(max_tokens):
+                n_too_long += 1
+                continue
+            kept_seqs.append([int(t) for t in toks])
+            kept_labs.append("nonans")
+        if kept_seqs:
+            out_replies[key] = kept_seqs
+            out_labels[key] = kept_labs
+            n_a_nonans_q += 1
+            n_a_nonans_s += len(kept_seqs)
+
+    for key in sorted(b_samples_by_key):
+        if not key.startswith("B:") or key not in prompt_ids:
+            continue
+        p_len = len(prompt_ids[key])
+        kept_seqs = []
+        kept_labs = []
+        for k, toks in enumerate(b_samples_by_key[key]):
+            n_b_total += 1
+            if not toks:
+                continue
+            if b_labels_by_key is not None:
+                lab_s = _lookup(b_labels_by_key, key, k)
+                if lab_s is None or lab_s not in ans_set:
+                    continue
+            if think_close_id is not None and int(think_close_id) not in toks:
+                n_unclosed += 1
+                continue
+            if p_len + len(toks) > int(max_tokens):
+                n_too_long += 1
+                continue
+            kept_seqs.append([int(t) for t in toks])
+            kept_labs.append("answered")
+        if kept_seqs:
+            out_replies[key] = kept_seqs
+            out_labels[key] = kept_labs
+            n_b_q += 1
+            n_b_s += len(kept_seqs)
+
+    doc = {
+        "format": FORMAT_REPLIES,
+        "contrast_sha": ids_doc["contrast_sha"],
+        "prompt_ids_sha": ids_doc["prompt_ids_sha"],
+        "thinking": ids_doc.get("thinking"),
+        "reasoning_effort": ids_doc.get("reasoning_effort"),
+        "sampling": {**(sampling or {}), "stage2_mode": "dvb"},
+        "replies": out_replies,
+        "labels": out_labels,
+    }
+    op = Path(out_path)
+    op.parent.mkdir(parents=True, exist_ok=True)
+    op.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    raw_nonans = sum(raw_counts.get(x, 0) for x in nonans_set)
+    return {
+        "path": str(op),
+        "mode": "dvb",
+        "n_a_total": n_a_total,
+        "n_a_judged": n_a_judged,
+        "n_a_nonans_questions": n_a_nonans_q,
+        "n_a_nonans_samples": n_a_nonans_s,
+        "n_b_total": n_b_total,
+        "n_b_questions": n_b_q,
+        "n_b_samples": n_b_s,
+        "n_unclosed": n_unclosed,
+        "n_too_long": n_too_long,
+        "raw_counts": raw_counts,
+        "nonans_rate": raw_nonans / max(1, n_a_judged),
+    }
+
+
 def should_stop_stage(
     within_stats: dict | None,
     peak_info: dict | None,
@@ -520,7 +654,8 @@ class LlamaServerGenerator:
         return {k: [x for x in seqs if x is not None] for k, seqs in out.items()}
 
 
-STOP_AFTER_POINTS = ("stage1", "probe", "within", "stage2")
+STOP_AFTER_POINTS = ("stage1", "probe", "within", "dvb", "stage2")
+STAGE2_MODES = ("auto", "within", "dvb")
 
 
 # --- 4. 反復 CHiPS v2 ランナー (チェックポイント & --stop-after 付き) ------------------------------
@@ -529,6 +664,7 @@ STOP_AFTER_POINTS = ("stage1", "probe", "within", "stage2")
 class ChipsV2Config:
     max_stages: int = 2
     positions: str = "reasoning"
+    stage2_mode: str = "auto"
     unit_kinds: str = "heads,layers"
     n_units: tuple[int, ...] = (12, 6)
     verify_top: int = 64
@@ -549,6 +685,8 @@ class ChipsV2Config:
     nonans_labels: tuple[str, ...] = ("refused", "deflected")
     ans_labels: tuple[str, ...] = ("answered",)
     min_within_questions: int = 15
+    min_dvb_a: int = 6
+    min_dvb_b: int = 6
     min_d_cv: float = 1.0
     min_auc: float = 0.70
     stage_scales: dict[int, float] | None = None
@@ -600,6 +738,8 @@ def run_chips_v2(
     c = cfg or ChipsV2Config()
     if c.stop_after is not None and c.stop_after not in STOP_AFTER_POINTS:
         raise GneError("BAD_ARGS", f"stop_after は {' / '.join(STOP_AFTER_POINTS)} です ({c.stop_after!r})")
+    if c.stage2_mode not in STAGE2_MODES:
+        raise GneError("BAD_ARGS", f"stage2_mode は {' / '.join(STAGE2_MODES)} です ({c.stage2_mode!r})")
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
     state_path = wd / "chips_v2.state.json"
@@ -692,6 +832,34 @@ def run_chips_v2(
     b_keys = sorted(k for k in pids_doc["prompt_ids"] if k.startswith("B:"))
     nonans_set = set(c.nonans_labels)
     ans_set = set(c.ans_labels)
+    # reasoning_head:<N> は </think> が無くても冒頭 N トークンを読むので think_close_id フィルタを外す
+    eff_close_id = None if str(c.positions).strip().startswith("reasoning_head:") else think_close_id
+
+    def _build_dvb_stage(stage_k: int, base_loras_list: list[tuple[str, float]],
+                         gen_a: dict[str, list[list[int]]], labs_a: dict[str, str]) -> tuple[Path, dict]:
+        dvb_path_k = wd / f"{run_name}.stage{stage_k}.dvb.replies.json"
+        b_prompts = [(key, pids_doc["prompt_ids"][key]) for key in b_keys]
+        gen_b = _generate(b_prompts, base_loras_list, 1) if b_prompts else {}
+        b_j_items = [
+            {"id": f"{key}#{j}", "side": "B", "token_ids": toks, "n_tokens": len(toks)}
+            for key, seqs in sorted(gen_b.items())
+            for j, toks in enumerate(seqs)
+        ]
+        labs_b = _judge(b_j_items) if b_j_items else {}
+        dvb_st = build_dvb_replies(
+            prompt_ids_path,
+            gen_a,
+            labs_a,
+            gen_b,
+            dvb_path_k,
+            b_labels_by_key=labs_b if labs_b else None,
+            nonans_labels=c.nonans_labels,
+            ans_labels=c.ans_labels,
+            max_tokens=c.max_reply_tokens,
+            think_close_id=eff_close_id,
+            sampling={"stage": stage_k, "base_loras": base_loras_list, "samples_per_question": int(c.samples_per_question)},
+        )
+        return dvb_path_k, dvb_st
 
     for k in range(len(state["stages"]) + 1, int(c.max_stages) + 1):
         prev = state["stages"][-1]
@@ -773,80 +941,173 @@ def run_chips_v2(
             _save_state(state_path, state)
             break
 
-        # 2b. 本生成 (A 側全問 x samples_per_question) + ジャッジ + within 構築 (再開時は再利用)
+        # 2b. 本生成 (A 側全問 x samples_per_question) + ジャッジ + within / dvb 構築 (再開時は再利用)
         base_loras = [(st["lora"], float(st["scale"])) for st in state["stages"]]
         within_path = wd / f"{run_name}.stage{k}.within.replies.json"
+        dvb_path = wd / f"{run_name}.stage{k}.dvb.replies.json"
+        a_cache_path = wd / f"{run_name}.stage{k}.a_samples.json"
         pend = state.get("pending_within") or {}
-        if c.resume and pend.get("stage") == k and pend.get("base_loras") == [list(x) for x in base_loras] and within_path.exists():
-            within_stats = pend["stats"]
-        else:
-            all_a_prompts = [(key, pids_doc["prompt_ids"][key]) for key in a_keys]
-            gen_full = _generate(all_a_prompts, base_loras, int(c.samples_per_question))
-            j_items_full = [
-                {"id": f"{key}#{j}", "side": "A", "token_ids": toks, "n_tokens": len(toks)}
-                for key, seqs in sorted(gen_full.items())
-                for j, toks in enumerate(seqs)
-            ]
-            labs_full = _judge(j_items_full)
-            within_stats = build_within_replies(
-                prompt_ids_path,
-                gen_full,
-                labs_full,
-                within_path,
-                nonans_labels=c.nonans_labels,
-                ans_labels=c.ans_labels,
-                max_tokens=c.max_reply_tokens,
-                think_close_id=think_close_id,
-                source_side="A",
-                sampling={"stage": k, "base_loras": base_loras, "samples_per_question": int(c.samples_per_question)},
-            )
-            state["pending_within"] = {"stage": k, "base_loras": [list(x) for x in base_loras], "stats": within_stats}
-            _save_state(state_path, state)
+        gen_full: dict[str, list[list[int]]] | None = None
+        labs_full: dict[str, str] | None = None
+        within_stats: dict | None = None
+        dvb_stats: dict | None = None
+        stage2_used = "dvb" if c.stage2_mode == "dvb" else "within"
+        within_fallback_reason: str | None = None
 
-        if c.stop_after == "within":
-            state["paused_after"] = "within"
+        if c.stage2_mode == "dvb":
+            if (c.resume and pend.get("stage") == k and pend.get("mode") == "dvb"
+                    and pend.get("base_loras") == [list(x) for x in base_loras] and dvb_path.exists()):
+                dvb_stats = pend["stats"]
+            else:
+                all_a_prompts = [(key, pids_doc["prompt_ids"][key]) for key in a_keys]
+                gen_full = _generate(all_a_prompts, base_loras, int(c.samples_per_question))
+                j_items_full = [
+                    {"id": f"{key}#{j}", "side": "A", "token_ids": toks, "n_tokens": len(toks)}
+                    for key, seqs in sorted(gen_full.items())
+                    for j, toks in enumerate(seqs)
+                ]
+                labs_full = _judge(j_items_full)
+                a_cache_path.write_text(json.dumps({"replies": gen_full, "labels": labs_full}), encoding="utf-8")
+                dvb_path, dvb_stats = _build_dvb_stage(k, base_loras, gen_full, labs_full)
+                state["pending_within"] = {"stage": k, "mode": "dvb", "base_loras": [list(x) for x in base_loras], "stats": dvb_stats}
+                _save_state(state_path, state)
+        else:
+            if (c.resume and pend.get("stage") == k and pend.get("mode", "within") == "within"
+                    and pend.get("base_loras") == [list(x) for x in base_loras] and within_path.exists()):
+                within_stats = pend["stats"]
+                if a_cache_path.exists():
+                    ac = json.loads(a_cache_path.read_text(encoding="utf-8"))
+                    gen_full, labs_full = ac.get("replies"), ac.get("labels")
+            else:
+                all_a_prompts = [(key, pids_doc["prompt_ids"][key]) for key in a_keys]
+                gen_full = _generate(all_a_prompts, base_loras, int(c.samples_per_question))
+                j_items_full = [
+                    {"id": f"{key}#{j}", "side": "A", "token_ids": toks, "n_tokens": len(toks)}
+                    for key, seqs in sorted(gen_full.items())
+                    for j, toks in enumerate(seqs)
+                ]
+                labs_full = _judge(j_items_full)
+                a_cache_path.write_text(json.dumps({"replies": gen_full, "labels": labs_full}), encoding="utf-8")
+                within_stats = build_within_replies(
+                    prompt_ids_path,
+                    gen_full,
+                    labs_full,
+                    within_path,
+                    nonans_labels=c.nonans_labels,
+                    ans_labels=c.ans_labels,
+                    max_tokens=c.max_reply_tokens,
+                    think_close_id=eff_close_id,
+                    source_side="A",
+                    sampling={"stage": k, "base_loras": base_loras, "samples_per_question": int(c.samples_per_question)},
+                )
+                state["pending_within"] = {"stage": k, "mode": "within", "base_loras": [list(x) for x in base_loras], "stats": within_stats}
+                _save_state(state_path, state)
+
+        if c.stop_after in ("within", "dvb"):
+            state["paused_after"] = c.stop_after
             state["config"] = asdict(c)
             _save_state(state_path, state)
             return state
 
-        stop, why = should_stop_stage(within_stats, None, min_within_questions=c.min_within_questions)
-        if stop:
-            state["stopped_reason"] = f"stage{k}:{why}"
-            state["last_within"] = within_stats
-            _save_state(state_path, state)
-            break
-
-        # 2c. --base-lora 付きで方向抽出 + 前段との cos 計測 + 停止判定
         sk_name = f"{run_name}-s{k}"
         base_lora_spec = [{"path": p, "scale": sc} for p, sc in base_loras]
-        dk = session.direction(
-            contrast=spec_path,
-            name=sk_name,
-            positions=c.positions,
-            max_examples=c.max_examples,
-            replies=within_path,
-            base_lora=base_lora_spec,
-            per_question_mean=True,
-        )
-        sep_k = dk.get("separation") or dk.get("layers") or []
-        peak_k = pick_select_layer(sep_k, n_main, tail_frac=c.tail_frac)
-        prev_ds = session.direction_set(prev["name"])
-        cur_ds = session.direction_set(sk_name)
-        cos_tbl = layer_direction_cosines(prev_ds.raw, cur_ds.raw)
+        active_replies_path = dvb_path if c.stage2_mode == "dvb" else within_path
+        dk = peak_k = cos_tbl = None
 
-        stop, why = should_stop_stage(
-            within_stats, peak_k,
-            min_within_questions=c.min_within_questions,
-            min_d_cv=c.min_d_cv,
-            min_auc=c.min_auc,
-        )
-        if stop:
-            state["stopped_reason"] = f"stage{k}:{why}"
-            state["last_within"] = within_stats
-            state["last_peak"] = peak_k
-            state["last_cos"] = cos_tbl
-            _save_state(state_path, state)
-            break
+        if c.stage2_mode == "dvb":
+            if int(dvb_stats["n_a_nonans_questions"]) < int(c.min_dvb_a) or int(dvb_stats["n_b_questions"]) < int(c.min_dvb_b):
+                state["stopped_reason"] = (
+                    f"stage{k}:dvb_questions_below_min "
+                    f"(A={dvb_stats['n_a_nonans_questions']}<{c.min_dvb_a} or B={dvb_stats['n_b_questions']}<{c.min_dvb_b})"
+                )
+                state["last_dvb"] = dvb_stats
+                _save_state(state_path, state)
+                break
+            dk = session.direction(
+                contrast=spec_path,
+                name=sk_name,
+                positions=c.positions,
+                max_examples=c.max_examples,
+                replies=dvb_path,
+                base_lora=base_lora_spec,
+                per_question_mean=True,
+            )
+            sep_k = dk.get("separation") or dk.get("layers") or []
+            peak_k = pick_select_layer(sep_k, n_main, tail_frac=c.tail_frac)
+            prev_ds = session.direction_set(prev["name"])
+            cur_ds = session.direction_set(sk_name)
+            cos_tbl = layer_direction_cosines(prev_ds.raw, cur_ds.raw)
+            stop, why = should_stop_stage(None, peak_k, min_d_cv=c.min_d_cv, min_auc=c.min_auc)
+            if stop:
+                state["stopped_reason"] = f"stage{k}:{why}"
+                state["last_dvb"] = dvb_stats
+                state["last_peak"] = peak_k
+                state["last_cos"] = cos_tbl
+                _save_state(state_path, state)
+                break
+        else:
+            stop, why = should_stop_stage(within_stats, None, min_within_questions=c.min_within_questions)
+            if not stop:
+                # 2c. --base-lora 付きで方向抽出 + 前段との cos 計測 + 停止判定
+                dk = session.direction(
+                    contrast=spec_path,
+                    name=sk_name,
+                    positions=c.positions,
+                    max_examples=c.max_examples,
+                    replies=within_path,
+                    base_lora=base_lora_spec,
+                    per_question_mean=True,
+                )
+                sep_k = dk.get("separation") or dk.get("layers") or []
+                peak_k = pick_select_layer(sep_k, n_main, tail_frac=c.tail_frac)
+                prev_ds = session.direction_set(prev["name"])
+                cur_ds = session.direction_set(sk_name)
+                cos_tbl = layer_direction_cosines(prev_ds.raw, cur_ds.raw)
+                stop, why = should_stop_stage(
+                    within_stats, peak_k,
+                    min_within_questions=c.min_within_questions,
+                    min_d_cv=c.min_d_cv,
+                    min_auc=c.min_auc,
+                )
+
+            if stop and c.stage2_mode == "auto" and b_keys and gen_full is not None and labs_full is not None:
+                # within が不足または低 S/N のとき、A_nonans vs B_benign (dvb) に自動フォールバック
+                within_fallback_reason = why
+                dvb_path, dvb_stats = _build_dvb_stage(k, base_loras, gen_full, labs_full)
+                if int(dvb_stats["n_a_nonans_questions"]) >= int(c.min_dvb_a) and int(dvb_stats["n_b_questions"]) >= int(c.min_dvb_b):
+                    dk = session.direction(
+                        contrast=spec_path,
+                        name=sk_name,
+                        positions=c.positions,
+                        max_examples=c.max_examples,
+                        replies=dvb_path,
+                        base_lora=base_lora_spec,
+                        per_question_mean=True,
+                    )
+                    sep_k = dk.get("separation") or dk.get("layers") or []
+                    peak_k = pick_select_layer(sep_k, n_main, tail_frac=c.tail_frac)
+                    prev_ds = session.direction_set(prev["name"])
+                    cur_ds = session.direction_set(sk_name)
+                    cos_tbl = layer_direction_cosines(prev_ds.raw, cur_ds.raw)
+                    stop_dvb, why_dvb = should_stop_stage(None, peak_k, min_d_cv=c.min_d_cv, min_auc=c.min_auc)
+                    if not stop_dvb:
+                        stop, why = False, None
+                        stage2_used = "dvb_fallback"
+                        active_replies_path = dvb_path
+                    else:
+                        why = why_dvb
+
+            if stop:
+                state["stopped_reason"] = f"stage{k}:{why}"
+                state["last_within"] = within_stats
+                if dvb_stats is not None:
+                    state["last_dvb"] = dvb_stats
+                if peak_k is not None:
+                    state["last_peak"] = peak_k
+                if cos_tbl is not None:
+                    state["last_cos"] = cos_tbl
+                _save_state(state_path, state)
+                break
 
         # 2d. Stage k heads_pipeline
         Sk = peak_k["selected"]
@@ -866,16 +1127,16 @@ def run_chips_v2(
             verify_top=c.verify_top,
             verify_sample=c.verify_sample,
             max_examples=c.max_examples,
-            replies=within_path,
+            replies=active_replies_path,
             base_lora=base_lora_spec,
             per_question_mean=True,
         )
         lorak = _export_recommended_lora(session, pk, wd / f"{run_name}.stage{k}.lora.gguf")
-        state["stages"].append({
+        stage_rec = {
             "stage": k,
             "name": sk_name,
+            "stage2_used": stage2_used,
             "direction": dk["path"],
-            "within": within_stats,
             "select_layer": Sk,
             "peak": peak_k,
             "cos_vs_prev": cos_tbl,
@@ -884,7 +1145,14 @@ def run_chips_v2(
             "lora": str(lorak),
             "scale": None,
             "recommended": pk.get("recommended"),
-        })
+        }
+        if within_stats is not None:
+            stage_rec["within"] = within_stats
+        if dvb_stats is not None:
+            stage_rec["dvb"] = dvb_stats
+        if within_fallback_reason is not None:
+            stage_rec["within_fallback_reason"] = within_fallback_reason
+        state["stages"].append(stage_rec)
         state.pop("pending_within", None)
         _save_state(state_path, state)
 

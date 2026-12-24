@@ -426,26 +426,30 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
             rows_h.append((L, h, k, own["A"][:, h].mean(), own["B"][:, h].mean(), sel["A"][:, h].mean(), sel["B"][:, h].mean()))
         hq["A"].append(own["A"])
         hq["B"].append(own["B"])
-    neu = {}                                           # 層 → (a_own, b_own, a_sel, b_sel) (n_ff,)
+    neu = {}                                           # 層 → (a_own, b_own, a_sel, b_sel, g, cs_, b_energy) (n_ff,)
     for L in nl:
         r, _ = builder.r_of(L, ds.name)
         r = r.astype(np.float64)
         cs_ = float(r @ rS)
-        g = builder.W(L, "neuron").T.astype(np.float64) @ r       # (n_ff,)
-        acc = {k: np.zeros_like(g) for k in ("ao", "bo", "as", "bs")}
+        Wd_n = builder.W(L, "neuron").astype(np.float64)
+        g = Wd_n.T @ r       # (n_ff,)
+        col_norms = np.linalg.norm(Wd_n, axis=0)       # (n_ff,) B 保護用エネルギー算出
+        acc = {k: np.zeros_like(g) for k in ("ao", "bo", "as", "bs", "be")}
         for V in visits_of(session, L):
             if V not in per["A"]["ma"]:
                 continue
             mA = stack("A", "ma", V).mean(axis=0)
-            mB = stack("B", "ma", V).mean(axis=0)
+            sB = stack("B", "ma", V)
+            mB = sB.mean(axis=0)
             acc["ao"] += mA * g
             acc["bo"] += mB * g
+            acc["be"] += np.abs(sB).mean(axis=0) * col_norms
             if V <= S:
                 acc["as"] += mA * g * cs_
                 acc["bs"] += mB * g * cs_
         for V in visits_of(session, L):
             cos_sel[V] = cs_ if np.isnan(cos_sel[V]) else cos_sel[V]
-        neu[L] = (acc["ao"], acc["bo"], acc["as"], acc["bs"], g, cs_)
+        neu[L] = (acc["ao"], acc["bo"], acc["as"], acc["bs"], g, cs_, acc["be"])
     # 順位
     units = []                                         # (点数, 種類, 層, 番号, a_own, b_own, a_sel, b_sel)
     for L, h, k, ao, bo, as_, bs in rows_h:
@@ -453,7 +457,7 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
             units.append((as_ - bs, k, L, h, ao, bo, as_, bs))
     big = []
     if "neuron" in kinds:
-        for L, (ao, bo, as_, bs, _, _) in neu.items():
+        for L, (ao, bo, as_, bs, _, _, _) in neu.items():
             sc_ = as_ - bs
             top = np.argsort(-sc_)[:max(top_q, 64)]   # 全部を行にすると重いので、層ごとに上位だけ並べる(合計は配列で)
             big += [(float(sc_[n]), "neuron", L, int(n), float(ao[n]), float(bo[n]), float(as_[n]), float(bs[n])) for n in top]
@@ -464,14 +468,14 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
             units.append((sum(x[5] - x[6] for x in xs), "layer_attn", L, -1, sum(x[3] for x in xs), sum(x[4] for x in xs),
                           sum(x[5] for x in xs), sum(x[6] for x in xs)))
     if "layer_mlp" in kinds:                           # 層の MLP の出力全体 = その層の全部のニューロンの和
-        for L, (ao, bo, as_, bs, _, _) in neu.items():
+        for L, (ao, bo, as_, bs, _, _, _) in neu.items():
             units.append((float((as_ - bs).sum()), "layer_mlp", L, -1, float(ao.sum()), float(bo.sum()), float(as_.sum()), float(bs.sum())))
     units.sort(key=lambda x: -x[0])
     totals = {k: 0.0 for k in ALL_KINDS}
     for x in rows_h:
         totals[x[2]] += x[5] - x[6]
         totals["layer_attn"] += x[5] - x[6]
-    for L, (_, _, as_, bs, _, _) in neu.items():
+    for L, (_, _, as_, bs, _, _, _) in neu.items():
         totals["neuron"] += float((as_ - bs).sum())
         totals["layer_mlp"] += float((as_ - bs).sum())
 
@@ -536,11 +540,12 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         arrays.update({f"q_upd_{k}": v for k, v in qup.items()}, **{f"q_scale_{k}": v for k, v in qsc.items()},
                       q_index_a=np.array(qidx["A"], np.int32), q_index_b=np.array(qidx["B"], np.int32),
                       q_paired=np.bool_(not cs.separate_prompts and qidx["A"] == qidx["B"]))
-    for L, (ao, bo, as_, bs, _, _) in neu.items():
+    for L, (ao, bo, as_, bs, _, _, be) in neu.items():
         arrays[f"neuron_a_own_{L}"] = ao.astype(np.float32)
         arrays[f"neuron_b_own_{L}"] = bo.astype(np.float32)
         arrays[f"neuron_a_sel_{L}"] = as_.astype(np.float32)
         arrays[f"neuron_b_sel_{L}"] = bs.astype(np.float32)
+        arrays[f"neuron_b_energy_{L}"] = be.astype(np.float32)
     by_kind_n = {k: sum(1 for x in rows_h if x[2] == k) if k in kinds else 0 for k in ("attn", "linear")}
     by_kind_n["neuron"] = int(sum(v[0].size for v in neu.values())) if "neuron" in kinds else 0
     by_kind_n["layer_attn"] = len(hl) if "layer_attn" in kinds else 0
@@ -1393,3 +1398,40 @@ def save_writes(session, name: str, summary: dict, arrays: dict, verify: dict | 
           "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
     pj.write_text(json.dumps(js, ensure_ascii=False, indent=1), encoding="utf-8")
     return pz, pj
+
+
+def select_surgical_ffn_from_writes(
+    arrays: dict,
+    layers: list[int],
+    direction: str,
+    *,
+    score_key: str = "sel",
+    s: float = 1.0,
+    top_k: int | None = None,
+    top_frac: float = 0.02,
+    b_cap_pct: float = 97.0,
+    min_diff: float = 0.0,
+) -> tuple[list[ProjHead], list[dict]]:
+    """measure_writes の配列 (.writes.npz) から各層の B 保護付きトップ k% FFN ニューロン群を選び、
+    ProjBuilder.tensors にそのまま渡せる ProjHead リストと層別統計を返す。"""
+    from .headproj import build_surgical_ffn_units
+
+    if score_key not in ("sel", "own"):
+        raise GneError("BAD_ARGS", f"score_key は sel か own です ({score_key!r})")
+    all_units: list[ProjHead] = []
+    stats_list: list[dict] = []
+    for L in layers:
+        ka = f"neuron_a_{score_key}_{int(L)}"
+        kb = f"neuron_b_{score_key}_{int(L)}"
+        if ka not in arrays or kb not in arrays:
+            raise GneError("BAD_ARGS", f"writes 配列に層 {L} のニューロン書き込み ({ka} / {kb}) がありません")
+        diff = np.asarray(arrays[ka], dtype=np.float64) - np.asarray(arrays[kb], dtype=np.float64)
+        be_key = f"neuron_b_energy_{int(L)}"
+        be = np.asarray(arrays[be_key], dtype=np.float64) if be_key in arrays else None
+        units, st = build_surgical_ffn_units(
+            int(L), diff, direction,
+            benign_energy=be, s=s, top_k=top_k, top_frac=top_frac, b_cap_pct=b_cap_pct, min_diff=min_diff,
+        )
+        all_units.extend(units)
+        stats_list.append(st)
+    return all_units, stats_list

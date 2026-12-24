@@ -374,7 +374,7 @@ def reply_items(e, cs, seqs, rf: RepliesFile, kind: str, pat, split, *, max_exam
     from .inkling_pipeline import rows_for
     if rf.pick and rf.pick["mode"] == "within" and kind == "last":
         raise GneError("BAD_ARGS", "pick の within(同じ質問の返事をラベルで分ける)では、last は A と B で同じ列(質問だけ)なので差が 0 です",
-                       "positions answer / response / reasoning / after:<正規表現> を使ってください")
+                       "positions answer / response / reasoning / reasoning_head:<N> / after:<正規表現> を使ってください")
     cap = max_ctx()
     built: dict = {}
     skipped = {"A": 0, "B": 0}
@@ -438,7 +438,7 @@ def preflight(e, cs, rf: RepliesFile, positions: list[str], think: tuple, *, max
         raise GneError("BAD_ARGS", "返事のファイル(--replies)は思考ありのとき(--thinking)だけです")
     bad = [p for p in positions if not (is_reply_position(p) or p == "last")]
     if bad:
-        raise GneError("BAD_ARGS", f"返事のファイル(--replies)は positions answer / response / reasoning / after:<正規表現> / last で使います"
+        raise GneError("BAD_ARGS", f"返事のファイル(--replies)は positions answer / response / reasoning / reasoning_head:<N> / after:<正規表現> / last で使います"
                                    f"({bad[0]} では返事を読みません)")
     if cs.has_recipes:
         rf.check(cs, None, think)
