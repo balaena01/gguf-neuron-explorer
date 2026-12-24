@@ -31,15 +31,25 @@ class ExtraQuant:
     name: str
 
 
+# 同梱 libggml より新しい GGUF に現れる型の最小フォールバック: {type_id: (name, block_size, type_size)}
+# 例: Hy4.1-flash の 00002-of-00002.gguf (Engram テーブル per_layer_token_embd.weight) は GGML_TYPE_F8_E4M3 = 43
+_FALLBACK_QUANTS: dict[int, tuple[str, int, int]] = {
+    43: ("F8_E4M3", 1, 1),
+}
+
+
 def qtype_of(n: int):
     """GGUF の型番号 → GGMLQuantizationType か ExtraQuant。"""
     try:
         return GGMLQuantizationType(n)
     except ValueError:
         name = libggml.ggml_type_name(n)
-        if not name:
-            raise ValueError(f"未知の量子化型 {n}(同梱の llama.cpp より新しい GGUF の可能性)") from None
-        return ExtraQuant(n, name.decode().upper())
+        if name:
+            return ExtraQuant(n, name.decode().upper())
+        fb = _FALLBACK_QUANTS.get(int(n))
+        if fb is not None:
+            return ExtraQuant(int(n), fb[0])
+        raise ValueError(f"未知の量子化型 {n}(同梱の llama.cpp より新しい GGUF の可能性)") from None
 
 
 def _value(q) -> int:
@@ -50,7 +60,14 @@ def block_sizes(q) -> tuple[int, int]:
     """(ブロックの要素数, ブロックのバイト数)。"""
     if q in GGML_QUANT_SIZES:
         return GGML_QUANT_SIZES[q]
-    return int(libggml.ggml_blck_size(_value(q))), int(libggml.ggml_type_size(_value(q)))
+    v = _value(q)
+    # libggml が知らない型番号に ggml_blck_size/ggml_type_size を呼ぶと範囲外読み出しになるため先に確認する
+    if libggml.ggml_type_name(v):
+        return int(libggml.ggml_blck_size(v)), int(libggml.ggml_type_size(v))
+    fb = _FALLBACK_QUANTS.get(v)
+    if fb is not None:
+        return fb[1], fb[2]
+    raise ValueError(f"未知の量子化型 {v}(block_sizes を解決できません)")
 
 
 def byte_shape(np_dims: tuple[int, ...], q) -> tuple[int, ...]:

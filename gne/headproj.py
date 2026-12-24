@@ -442,7 +442,9 @@ class ProjBuilder:
             name = f"blk.{self.weights.stored(L)}.ffn_down_shexp.weight"
             return name, 0, int(self.weights.tensor(name).shape[0])
         if kind == "latent":
-            name = f"blk.{self.weights.stored(L)}.ffn_latent_up.weight"
+            name = self.weights.latent_up_name(L)
+            if name is None:
+                raise GneError("BAD_RECIPE", f"層 {L} に ffn_latent_up / ffn_routed_up はありません")
             return name, 0, int(self.weights.tensor(name).shape[0])
         if kind == "neuron":
             n_ff = self.weights.meta.n_ff_at(self.weights.stored(L))
@@ -681,7 +683,8 @@ def layer_summary(weights, heads: list[ProjHead], tens: dict[str, tuple[np.ndarr
                         **({"whole": [[p.s, p.direction] for p in ps if p.kind == "ffn"]} if any(p.kind == "ffn" for p in ps) else {})}
     for L, ps in sorted(bym.items()):
         recs = {}
-        for wk, tname in (("shexp", f"blk.{L}.ffn_down_shexp.weight"), ("latent", f"blk.{L}.ffn_latent_up.weight")):
+        lat_name = weights.latent_up_name(L) or f"blk.{L}.ffn_latent_up.weight"
+        for wk, tname in (("shexp", f"blk.{L}.ffn_down_shexp.weight"), ("latent", lat_name)):
             sub = [p for p in ps if p.kind == wk]
             if sub:
                 sn = stored_tensor_name(weights, tname)

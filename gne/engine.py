@@ -1049,16 +1049,21 @@ def render_template(template: str, messages: list[dict], *, enable_thinking: boo
     閉じずにそのまま置く。<think> で始まる文は thinking の途中として読む(テンプレートが開いた <think> と
     重ねない)。それ以外は返事の本文の途中(thinking なしなら空の think 欄の後ろ)。
     生成プロンプトなしの描画は、書きかけより前の会話だけを返す(書きかけは返事の区間に入る)。"""
+    from .think import _hy_think_tokens
+    hy_toks = _hy_think_tokens(template)
+    think_open = hy_toks[0] if hy_toks is not None else THINK_OPEN
+    if not enable_thinking and "reasoning_effort" not in extra and ("'no_think'" in template or '"no_think"' in template):
+        extra = {**extra, "reasoning_effort": "no_think"}
     if messages and messages[-1].get(IN_PROGRESS):
         text = messages[-1]["content"]
-        thinking = text.startswith(THINK_OPEN)
+        thinking = text.startswith(think_open)
         head = render_template(template, messages[:-1], enable_thinking=enable_thinking or thinking,
                                add_generation_prompt=add_generation_prompt, bos_token=bos_token,
                                eos_token=eos_token, **extra)
         if not add_generation_prompt:
             return head
-        if thinking and head.rstrip().endswith(THINK_OPEN):
-            head = head.rstrip()[:-len(THINK_OPEN)]
+        if thinking and head.rstrip().endswith(think_open):
+            head = head.rstrip()[:-len(think_open)]
         return head + text
     return template_env().from_string(template).render(
         messages=messages, add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking,

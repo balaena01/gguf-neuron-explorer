@@ -455,13 +455,22 @@ class Weights:
             raise GneError("BAD_RECIPE", f"層 {L} に shared expert はありません")
         return tensor_to_f32(self.tensor(name))
 
+    def latent_up_name(self, L: int) -> str | None:
+        """MoE latent bottleneck 出口のテンソル名 (nemochonk: ffn_latent_up / hy_v4_flash: ffn_routed_up)。"""
+        st_L = self.stored(L)
+        for base in ("ffn_latent_up", "ffn_routed_up"):
+            name = f"blk.{st_L}.{base}.weight"
+            if self.has_tensor(name):
+                return name
+        return None
+
     def latent_up(self, L: int) -> np.ndarray:
-        """MoE latent bottleneck 出口の W_latent_up (n_embd, n_latent)(nemochonk)。"""
+        """MoE latent bottleneck 出口の W_latent_up (n_embd, n_latent)(nemochonk / hy_v4_flash)。"""
         self._internal("専門家の重みを読む処理")
         from .steer import GneError
-        name = f"blk.{self.stored(L)}.ffn_latent_up.weight"
-        if not self.has_tensor(name):
-            raise GneError("BAD_RECIPE", f"層 {L} に ffn_latent_up はありません")
+        name = self.latent_up_name(L)
+        if name is None:
+            raise GneError("BAD_RECIPE", f"層 {L} に ffn_latent_up / ffn_routed_up はありません")
         return tensor_to_f32(self.tensor(name))
 
     def shexp_up(self, L: int) -> np.ndarray:

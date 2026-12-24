@@ -326,7 +326,7 @@ def writer_side(name_or_kind: str) -> str:
     """書き込み行列の名前か proj の種類 → mixer / ffn。"""
     if name_or_kind in KIND_SIDE:
         return KIND_SIDE[name_or_kind]
-    return "ffn" if (".ffn_down" in name_or_kind or ".ffn_latent_up" in name_or_kind) else "mixer"
+    return "ffn" if (".ffn_down" in name_or_kind or ".ffn_latent_up" in name_or_kind or ".ffn_routed_up" in name_or_kind) else "mixer"
 
 
 def corrected_dir(weights, L: int, r: np.ndarray, side: str, *, correction: bool = True) -> np.ndarray:
@@ -445,6 +445,8 @@ def projection_forecast(session, recipe, scales=(1.0,), text: str | None = None)
             else:
                 yu = y
         else:
+            if p.kind in ("shexp", "latent"):
+                continue
             a_nm = acts.get(L)
             if not a_nm or a_nm not in ac.extra:
                 continue

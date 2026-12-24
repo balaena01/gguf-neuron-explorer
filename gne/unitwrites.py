@@ -199,10 +199,13 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         want |= {f"mhc_attn_gates-{L}", f"mhc_ffn_gates-{L}"}
     hc = int(e.hc_streams or 0)
     hc_ple = {int(x) for x in (w.field(f"{w.meta.arch}.ple.layers", None) or [])} if hc else set()
+    hc_mid_base = "hc_attn_out" if (hc and exec_layers and f"hc_attn_out-{exec_layers[0]}" in names) else "hc_combine"
+    hc_engram = {L for L in hc_ple if f"engram_out-{L}" in names} if hc else set()
     hc_chk: dict[str, list] = {"attn": [], "mlp": []}     # 層・質問ごとの (fit, cos)。hc_write_coefs
     if hc:                                           # 残差が複数本の流れ: 流れごとの書き込みの倍率を、流れを並べた残差から読む(hc_write_coefs)
-        want |= {f"hc_streams-{L}" for L in exec_layers} | {f"hc_combine-{L}" for L in exec_layers} | {"hc_init"} \
-            | {f"{n}-{L}" for L in hc_ple for n in ("ple_gated_value", "ple_conv_out")}
+        want |= {f"hc_streams-{L}" for L in exec_layers} | {f"{hc_mid_base}-{L}" for L in exec_layers} | {"hc_init"} \
+            | {f"engram_out-{L}" for L in hc_engram} \
+            | {f"{n}-{L}" for L in (hc_ple - hc_engram) for n in ("ple_gated_value", "ple_conv_out")}
         lacking_mix = [L for L in exec_layers if L not in mixn]
         if lacking_mix:
             raise GneError("ARCH_UNSUPPORTED", f"層 {lacking_mix[:6]} の注意の出力(残差に足す前)が捕捉できません")
@@ -244,8 +247,13 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                         hc_chk["attn"].append(chk_a)
                         hc_chk["mlp"].append(chk_m)
                         if L in hc_ple:                  # n-gram の埋め込みが注意の前に足す量(流れの平均)。層の確かめで引く
-                            pl = sum(got[f"{n}-{L}"].reshape(-1, hc, n_embd_)[rr].astype(np.float64).mean(axis=1)
-                                     for n in ("ple_gated_value", "ple_conv_out"))
+                            if f"engram_out-{L}" in got:
+                                prev_nm = "hc_init" if L == 0 else f"hc_streams-{L - 1}"
+                                pl = (got[f"engram_out-{L}"].reshape(-1, hc, n_embd_)[rr].astype(np.float64)
+                                      - got[prev_nm].reshape(-1, hc, n_embd_)[rr].astype(np.float64)).mean(axis=1)
+                            else:
+                                pl = sum(got[f"{n}-{L}"].reshape(-1, hc, n_embd_)[rr].astype(np.float64).mean(axis=1)
+                                         for n in ("ple_gated_value", "ple_conv_out"))
                             per[side]["pl"][L].append(pl.mean(axis=0).astype(np.float32))
 
                     def wmean(x, c):
@@ -607,10 +615,14 @@ def hc_write_coefs(got: dict, L: int, rr, hc: int, attn_name: str, ple: bool = F
         cos = np.abs(dot[big] / np.maximum(nn[big], 1e-300))
         return wgt.mean(axis=1), (float(fit[ok].max()) if ok.any() else float("nan"), float(cos.min()) if cos.size else float("nan"))
 
-    prev = streams("hc_init" if L == 0 else f"hc_streams-{L - 1}")
-    if ple:
-        prev = prev + streams(f"ple_gated_value-{L}") + streams(f"ple_conv_out-{L}")
-    mid = streams(f"hc_combine-{L}")
+    if ple and f"engram_out-{L}" in got:
+        prev = streams(f"engram_out-{L}")
+    else:
+        prev = streams("hc_init" if L == 0 else f"hc_streams-{L - 1}")
+        if ple:
+            prev = prev + streams(f"ple_gated_value-{L}") + streams(f"ple_conv_out-{L}")
+    mid_nm = f"hc_attn_out-{L}" if f"hc_attn_out-{L}" in got else f"hc_combine-{L}"
+    mid = streams(mid_nm)
     ca, cos_a = coef(mid - prev, rows(attn_name))
     cm, cos_m = coef(streams(f"hc_streams-{L}") - mid, rows(f"ffn_out-{L}"))
     return ca, cm, cos_a, cos_m
@@ -847,7 +859,7 @@ def writer_candidates(session, select_layer: int, *, kinds=LAYER_KINDS,
         if "layer_shexp" in kind_set and w.has_tensor(f"blk.{st_L}.ffn_down_shexp.weight"):
             rows.append({"label": f"{L}:shexp", "layer": L, "index": -1, "kind": "layer_shexp",
                          "score": 0.0, "share": None, "own": 0.0})
-        if "layer_latent" in kind_set and w.has_tensor(f"blk.{st_L}.ffn_latent_up.weight"):
+        if "layer_latent" in kind_set and w.latent_up_name(L) is not None:
             rows.append({"label": f"{L}:latent", "layer": L, "index": -1, "kind": "layer_latent",
                          "score": 0.0, "share": None, "own": 0.0})
     return rows

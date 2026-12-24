@@ -198,7 +198,7 @@ def arch_info(weights) -> ArchInfo:
         layers.append(LayerInfo(L, mixer, nh, nkv, ffn, n_ff, n_exp, used, n_shexp,
                                 "post_ffw_norm.weight" in ts, hd, writer if wt is not None else None, outs,
                                 bias, routing, None if norm is None or not ffn.startswith("moe") else bool(norm),
-                                top_k if mixer == "attention" and _per_layer(compress, L) else 0, has("ple_"),
+                                top_k if mixer == "attention" and _per_layer(compress, L) else 0, has("ple_", "engram_"),
                                 lp.visit(L) if lp is not None else 0, lp.stored(L) if lp is not None else L,
                                 pn_mix, pn_ffn, pn_kind,
                                 elp.segment(L) if elp is not None and 0 <= L < elp.n_stored else ""))
