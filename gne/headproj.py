@@ -750,14 +750,109 @@ def merge_tensors(*parts: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict[str,
 
 # --- 焼き込み(E.2)---------------------------------------------------------------------------------
 
+def export_surgical_ffn_lora(
+    weights,
+    writes_npz: str | Path | dict,
+    direction: str,
+    out: str | Path,
+    directions: DirSource | dict,
+    *,
+    layers: list[int] | None = None,
+    score_key: str = "sel",
+    s: float = 1.0,
+    top_k: int | None = None,
+    top_frac: float = 0.02,
+    b_cap_pct: float = 97.0,
+    min_diff: float = 0.0,
+    extra_heads: list[ProjHead] | None = None,
+    direction_layer: str = "own",
+    correction: bool = True,
+    orthonormalize: bool = True,
+    name: str | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> dict:
+    """measure_writes の .writes.npz から B 保護付きトップ k% FFN ニューロンを一括選出し、LoRA GGUF に書き出す。
+    同一層・同一方向のニューロン群は単一 rank-1 LoRA に畳まれ、extra_heads で低ドリフト mixer 層なども同時同梱できる。"""
+    import re
+    from .ablate import write_lora_tensors
+    from .unitwrites import select_surgical_ffn_from_writes
+
+    if isinstance(writes_npz, (str, Path)):
+        p_npz = Path(writes_npz)
+        if not p_npz.is_file():
+            raise GneError("FILE_NOT_FOUND", f"writes.npz がありません: {p_npz}")
+        with np.load(p_npz, allow_pickle=False) as z:
+            arrays = {k: z[k] for k in z.files}
+    else:
+        arrays = dict(writes_npz)
+
+    if layers is None:
+        pat = re.compile(rf"^neuron_a_{re.escape(score_key)}_(\d+)$")
+        layer_list = sorted(int(m.group(1)) for k in arrays if (m := pat.match(k)))
+        if not layer_list:
+            raise GneError("BAD_ARGS", f"writes 配列に neuron_a_{score_key}_<L> が見つかりません (--unit-kinds neurons/all で計測してください)")
+    else:
+        layer_list = sorted({int(L) for L in layers})
+        if not layer_list:
+            raise GneError("BAD_ARGS", "対象層が空です")
+
+    ffn_units, layer_stats = select_surgical_ffn_from_writes(
+        arrays, layer_list, direction,
+        score_key=score_key, s=s, top_k=top_k, top_frac=top_frac, b_cap_pct=b_cap_pct, min_diff=min_diff,
+    )
+    all_units: list[ProjHead] = list(ffn_units) + list(extra_heads or [])
+    if not all_units:
+        raise GneError("BAD_ARGS", "選出されたニューロン・ユニットが 0 件でした (top_frac / b_cap_pct / min_diff を見直してください)")
+
+    b = ProjBuilder(weights, directions, direction_layer=direction_layer, correction=correction,
+                    orthonormalize=orthonormalize)
+    tens = b.tensors(all_units, warn)
+    meta_summary = {
+        "direction": str(direction),
+        "score_key": str(score_key),
+        "s": float(s),
+        "top_k": int(top_k) if top_k is not None else None,
+        "top_frac": float(top_frac),
+        "b_cap_pct": float(b_cap_pct),
+        "orthonormalize": bool(orthonormalize),
+        "n_extra_heads": len(extra_heads or []),
+        "layers": [{k: v for k, v in st.items() if k != "indices"} for st in layer_stats],
+    }
+    m = weights.meta
+    lora_name = name or f"{m.name} surgical-ffn {direction}"
+    rep = write_lora_tensors(
+        weights, tens, out, name=lora_name,
+        kv={
+            "gne.surgical_ffn": json.dumps(meta_summary, ensure_ascii=False),
+            "gne.proj_correction": "postnorm" if correction else "none",
+        },
+    )
+    ranks = {k: int(A.shape[-2]) for k, (A, _) in sorted(tens.items())}
+    return {
+        **rep,
+        "direction": str(direction),
+        "orthonormalize": bool(orthonormalize),
+        "n_tensors": len(tens),
+        "ranks": ranks,
+        "max_rank": max(ranks.values()) if ranks else 0,
+        "total_neurons": int(sum(st["n_selected"] for st in layer_stats)),
+        "total_blocked_by_b_cap": int(sum(st["n_blocked_by_b_cap"] for st in layer_stats)),
+        "n_extra_heads": len(extra_heads or []),
+        "layers": layer_stats,
+        "units": [u.spec() for u in all_units],
+    }
+
+
 def bake_proj_gguf(weights, recipe: Recipe, dst: str | Path, directions: DirSource, *, requant: str = "q8_0",
-                   warn: Callable[[str], None] | None = None, correction: bool = True) -> dict:
+                   warn: Callable[[str], None] | None = None, correction: bool = True,
+                   orthonormalize: bool = False) -> dict:
     """残差に書き込む重み行列のうち proj(と、あればヘッド・ニューロンの gain)で書き換えるテンソルだけを Q8_0 か F16 にし、
     他は元のバイトのまま写した GGUF を書く。変化量は LoRA と同じ B @ A を元の重みに足したもの(LoRA 版と一致させるため)。
     書き換えたテンソル名と元の型は GGUF の gne.patches と、<dst>.headproj.json に残す。"""
     from .gain import bake_gain_gguf
     heads = proj_heads(recipe)
-    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction)
+    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction,
+                    orthonormalize=orthonormalize)
     extra = b.tensors(heads, warn) if heads else {}
     meta = {**proj_meta(heads, b), "proj_correction": "postnorm" if correction else "none"} if heads else None
     rep = bake_gain_gguf(weights, recipe, dst, requant=requant, extra=extra, extra_meta=meta)
@@ -770,7 +865,8 @@ def bake_proj_gguf(weights, recipe: Recipe, dst: str | Path, directions: DirSour
 def bake_proj_split(weights, recipe: Recipe, dst: str | Path, directions: DirSource, *, requant: str = "keep",
                     warn: Callable[[str], None] | None = None,
                     extra: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
-                    extra_meta: dict[str, object] | None = None, correction: bool = True) -> dict:
+                    extra_meta: dict[str, object] | None = None, correction: bool = True,
+                    orthonormalize: bool = False) -> dict:
     """分割 GGUF への焼き込み。書き換える重み行列は元と同じ型で量子化し直して同じ場所に書き戻すので、
     ファイルの大きさもヘッダーも変わらない(gne.* のメタデータは入れられないので、記録は <1 番目>.headproj.json に残す)。
     書き換えのない分割ファイルはそのまま写す。dst は出力の 1 番目のファイル(-00001-of-0000N.gguf で終わらなければ付ける)。
@@ -796,7 +892,8 @@ def bake_proj_split(weights, recipe: Recipe, dst: str | Path, directions: DirSou
     outs = [dst.parent / f"{stem}-{k + 1:05d}-of-{len(parts):05d}.gguf" for k in range(len(parts))]
     if any(o.resolve() == p.resolve() for o, p in zip(outs, parts)):
         raise GneError("BAD_ARGS", "出力が元のファイルと同じです")
-    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction)
+    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction,
+                    orthonormalize=orthonormalize)
     ptens = b.tensors(heads, warn) if heads else {}
     tens = merge_tensors(ptens, extra or {})
     if requant not in ("keep", "f16", "q8_0", "auto"):

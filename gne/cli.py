@@ -3144,7 +3144,8 @@ def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, u
                     direction_layer: Optional[str] = typer.Option(None, "--direction-layer", help="own(ヘッドの層の方向)/ base(基準層の方向)"),
                     lora_f16: bool = typer.Option(False, "--lora-f16", help="LoRA を F16 で書く(大きさが半分。精度は十分)"),
                     strip_meta: bool = typer.Option(False, "--strip-meta", help="人に渡す版: gne の記録(gne.* のメタデータ・レシピ・名前の印・横の .headproj.json)を残さない。LoRA では元のモデルを特定できる値(元のモデルの識別子、名前の欄に入る元のモデルの名前・レシピの名前)も書かず、名前の欄は --name(省くと adapter)"),
-                    name: Optional[str] = typer.Option(None, "--name", help="LoRA の名前の欄(general.name)。省くと「<元のモデルの名前> gain <レシピの名前>」、--strip-meta では adapter。--bake では使えない")):
+                    name: Optional[str] = typer.Option(None, "--name", help="LoRA の名前の欄(general.name)。省くと「<元のモデルの名前> gain <レシピの名前>」、--strip-meta では adapter。--bake では使えない"),
+                    orthonormalize: bool = typer.Option(False, "--orthonormalize/--no-orthonormalize", help="同一層の重なる列に複数方向が当たるとき QR 正規直交化で過反転を防ぐ")):
     """proj のユニット(L:Hh:sS@NAME、レシピの mode: proj)を LoRA アダプタ GGUF か焼き込み GGUF に書き出す(CHANGE-06 E、gne gain の別名)。
     同じ層・同じ方向のヘッドは階数 1 の LoRA に畳む。スケールパッチ(CHANGE-05 D)では表せないので、焼き込みは書き換える
     テンソルだけ量子化し直す。鍵つきの書き込み(keyed、L:ffn:keyed:aα@NAME#KEY、CHANGE-07)も受ける(層・鍵ごとに階数 1。
@@ -3159,7 +3160,7 @@ def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, u
     out = None if dry_run else (out or s.default_export_path(r, bake=bake, kind="headproj"))
     d = s.headproj_export(r, out, bake=bake, requant=requant, via_f16=via_f16, imatrix=str(imatrix) if imatrix else None,
                           llama_quantize=llama_quantize, verify=verify, contrast=contrast, strip_meta=strip_meta, into=into,
-                          lora_f16=lora_f16, name=name, **({"dry_run": True} if dry_run else {}))
+                          lora_f16=lora_f16, name=name, orthonormalize=orthonormalize, **({"dry_run": True} if dry_run else {}))
     if s.weights.inkling is not None:                 # Inkling 2: テンソルごとの書き方と、ファイル・VRAM の増え方
         return d, "\n".join(_inkling_export_lines(d, bake)), 0
     if hd:
@@ -5474,10 +5475,12 @@ def chips_v2_bake_cmd(c: Common, holder: dict,
                       imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="imatrix GGUF ファイル (IQ2/IQ3/K-quant 用)"),
                       in_place: bool = typer.Option(False, "--in-place", help="元 GGUF を直接上書きする"),
                       min_kept: float = typer.Option(0.35, "--min-kept", help="edit_kept の中断下限 (既定 0.35)"),
+                      allow_unsafe_qtypes: bool = typer.Option(False, "--allow-unsafe-qtypes", help="IQ1_S 等の超低ビット対象テンソルでも強制実行する"),
                       report: Optional[Path] = typer.Option(None, "--report", help="焼き込みレポート JSON の保存先")):
-    """複数 LoRA を 1 パス統合し、exact same-size (delta=+0) で GGUF へ焼き込む (NVFP4 .scale・imatrix 対応)。"""
+    """複数 LoRA を 1 パス統合し、exact same-size (delta=+0) で GGUF へ焼き込む (NVFP4 .scale・imatrix・IQ1_S 保護対応)。"""
     from .inplace_bake import bake_lora_inplace
-    d = bake_lora_inplace(src, lora, out, imatrix_path=imatrix, in_place=in_place, min_kept_abort=min_kept)
+    d = bake_lora_inplace(src, lora, out, imatrix_path=imatrix, in_place=in_place,
+                          min_kept_abort=min_kept, allow_unsafe_qtypes=allow_unsafe_qtypes)
     if report is not None:
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -5486,6 +5489,119 @@ def chips_v2_bake_cmd(c: Common, holder: dict,
            f"kept={d['min_kept']:.4f}..{d['max_kept']:.4f} med={d['med_kept']:.4f}, max_err={d['max_err']:.4f}, "
            f"sha256={d['sha256']})")
     return d, txt, 0
+
+
+@gne_command(chips_v2_app, "bake-quants", "chips-v2 bake-quants")
+def chips_v2_bake_quants_cmd(c: Common, holder: dict,
+                             src: Path = typer.Option(..., "--src", help="元 BF16/F16 GGUF ファイル"),
+                             lora: list[str] = typer.Option(..., "--lora", help="焼き込む LoRA (PATH または PATH:SCALE。複数回指定可)"),
+                             out_dir: Path = typer.Option(..., "--out-dir", "-o", help="焼き込み済み BF16 と各量子化 GGUF の出力フォルダ"),
+                             quants: str = typer.Option("Q8_0,Q6_K,Q5_K_M,Q4_K_M", "--quants", help="生成する量子化型 (カンマ区切り)"),
+                             stem: Optional[str] = typer.Option(None, "--stem", help="出力ファイル名のベース (省略時は元ファイル名から -BF16 を除去)"),
+                             imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="llama-quantize に渡す imatrix GGUF (任意)"),
+                             quantize_bin: Optional[Path] = typer.Option(None, "--quantize-bin", help="llama-quantize バイナリのパス (省略時は PATH)"),
+                             threads: Optional[int] = typer.Option(None, "--threads", help="llama-quantize のスレッド数"),
+                             min_kept: float = typer.Option(0.95, "--min-kept", help="BF16 焼き込み時の edit_kept 下限 (既定 0.95)"),
+                             drop_bf16: bool = typer.Option(False, "--drop-bf16", help="量子化完了後に一時 BF16 を削除する"),
+                             report: Optional[Path] = typer.Option(None, "--report", help="レポート JSON の保存先")):
+    """BF16/F16 へ W+dW を高精度焼き込みし、そのまま llama-quantize で複数量子化版を一発生成する。"""
+    from .inplace_bake import bake_and_quantize_singleshot
+    q_list = [x.strip() for x in quants.split(",") if x.strip()]
+    d = bake_and_quantize_singleshot(
+        src, lora, out_dir, q_list,
+        stem=stem, imatrix_path=imatrix, quantize_bin=quantize_bin,
+        threads=threads, min_kept_abort=min_kept, keep_bf16=not drop_bf16,
+    )
+    if report is not None:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    b = d["bf16"]
+    lines = [f"BF16: {b['dst']} (delta={b['delta_bytes']:+d}, kept={b['min_kept']:.5f}..{b['max_kept']:.5f})"]
+    for qr in d["quants"]:
+        lines.append(f"  {qr['quant']}: {qr['path']} ({qr['bytes']:,} B, {qr['seconds']}s, sha256={qr['sha256']})")
+    return d, "\n".join(lines), 0
+
+
+@gne_command(chips_v2_app, "surgical-ffn", "chips-v2 surgical-ffn")
+def chips_v2_surgical_ffn_cmd(
+    c: Common,
+    holder: dict,
+    writes: Path = typer.Option(..., "--writes", help="gne heads writes が出した .writes.npz ファイル"),
+    out: Path = typer.Option(..., "--out", "-o", help="出力先 .lora.gguf パス"),
+    direction: Optional[str] = typer.Option(None, "--direction", help="方向名 (省略時は横の .writes.json から自動取得)"),
+    layers: Optional[str] = typer.Option(None, "--layers", help="対象層 (例 14-37 や 15,17,19。省略時は .writes.npz の全 FFN 層)"),
+    top_frac: float = typer.Option(0.02, "--top-frac", help="各層で選ぶ上位割合 (既定 0.02 = 上位 2%)"),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="各層で選ぶニューロン数 (--top-frac より優先)"),
+    b_cap_pct: float = typer.Option(97.0, "--b-cap-pct", help="無害エネルギー保護パーセンタイル上限 (既定 97.0、100 で無効)"),
+    scale: float = typer.Option(1.0, "--scale", "-s", help="射影倍率 s (既定 1.0)"),
+    score_key: str = typer.Option("sel", "--score-key", help="書き込みスコア種別: sel (選択層への寄与) / own (自層)"),
+    direction_layer: str = typer.Option("own", "--direction-layer", help="方向の層: own / base"),
+    orthonormalize: bool = typer.Option(True, "--orthonormalize/--no-orthonormalize", help="多軸重複列を QR 正規直交化する (既定 True)"),
+    extra_unit: Optional[list[str]] = typer.Option(None, "--extra-unit", help="同時同梱する追加 proj ユニット (例 14:attn:s1@DIR。複数可)"),
+    recipe_out: Optional[Path] = typer.Option(None, "--recipe-out", help="選出した全ユニットを Recipe YAML にも保存する (任意)"),
+    name: Optional[str] = typer.Option(None, "--name", help="LoRA メタデータ名 (省略時は自動生成)"),
+):
+    """B 保護付きトップ k% FFN ニューロンを .writes.npz から一括選出し、rank-1 LoRA GGUF に書き出す (ultra-surgical CHiPS)。"""
+    from .headproj import export_surgical_ffn_lora, proj_heads
+    from .jobs import _layers
+
+    dir_name = direction
+    if not dir_name:
+        side_json = writes.with_suffix(".json")
+        if side_json.is_file():
+            try:
+                dir_name = json.loads(side_json.read_text(encoding="utf-8")).get("direction")
+            except Exception:
+                dir_name = None
+    if not dir_name:
+        raise GneError("BAD_ARGS", "--direction を指定してください (.writes.json から方向名を取得できませんでした)")
+
+    layer_list = None
+    if layers and str(layers).strip().lower() != "all":
+        layer_list = _layers(layers)
+
+    s = holder["session"] = c.session()
+    extra_heads = None
+    if extra_unit:
+        rec_extra = s.recipe(units=extra_unit, default_direction=dir_name, direction_layer=direction_layer)
+        extra_heads = proj_heads(rec_extra)
+
+    d = export_surgical_ffn_lora(
+        s.weights,
+        writes,
+        dir_name,
+        out,
+        s.direction_set,
+        layers=layer_list,
+        score_key=score_key,
+        s=scale,
+        top_k=top_k,
+        top_frac=top_frac,
+        b_cap_pct=b_cap_pct,
+        extra_heads=extra_heads,
+        direction_layer=direction_layer,
+        correction=bool(getattr(s, "proj_correction", True)),
+        orthonormalize=orthonormalize,
+        name=name,
+        warn=s.warn,
+    )
+    if recipe_out is not None:
+        rec_all = s.recipe(units=d["units"], direction_layer=direction_layer)
+        rec_all.save(recipe_out)
+        d["recipe_path"] = str(recipe_out)
+
+    lines = [
+        f"{d['path']} ({d['bytes'] / 1e6:.2f} MB, {d['n_tensors']} テンソル, max_rank={d['max_rank']}, "
+        f"neurons={d['total_neurons']}, blocked_by_b_cap={d['total_blocked_by_b_cap']}"
+        + (f", extra={d['n_extra_heads']}" if d["n_extra_heads"] else "") + ")"
+    ]
+    for st in d["layers"]:
+        be_txt = f" B_en={st['b_energy_share']:.2%}" if st.get("b_energy_share") is not None else ""
+        lines.append(
+            f"  L{st['layer']}: {st['n_selected']}/{st['n_total']} ({st['frac_selected']:.2%}) "
+            f"diff_share={st['diff_share']:.1%}{be_txt} blocked={st['n_blocked_by_b_cap']}"
+        )
+    return d, "\n".join(lines), 0
 
 
 if __name__ == "__main__":

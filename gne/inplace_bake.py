@@ -13,6 +13,7 @@ import hashlib
 import os
 import re
 import shutil
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -26,6 +27,9 @@ from .steer import GneError
 
 NVFP4_MAX_ABS = 2688.0          # NVFP4 (FP4 E2M1 x E4M3 block scale) の量子化上限の目安
 NVFP4_HEADROOM = 0.99
+# in-place 再量子化で編集維持率崩壊・破損リスクが高い超低ビット型 (1〜1.5 bit 系)
+UNSAFE_INPLACE_QTYPES = frozenset({"IQ1_S", "IQ1_M", "TQ1_0", "TQ2_0", "Q1_0"})
+HIGH_PRECISION_QTYPES = frozenset({"BF16", "F16", "F32"})
 
 
 def parse_lora_specs(specs: list[str | tuple[str | Path, float]]) -> list[tuple[Path, float]]:
@@ -73,6 +77,7 @@ def bake_lora_inplace(
     imatrix_path: str | Path | None = None,
     in_place: bool = False,
     min_kept_abort: float = 0.35,
+    allow_unsafe_qtypes: bool = False,
     compute_sha256: bool = True,
     progress: Callable[[int, int, str], None] | None = None,
 ) -> dict:
@@ -82,6 +87,8 @@ def bake_lora_inplace(
     - `in_place=True`: `src_gguf` を直接上書きする (`dst_gguf` は省略可)。
     - Companion `.scale` (F32, NVFP4 用) があれば自動でスケール連動再量子化を行う。
     - `imatrix_path` があれば各対象テンソルの重要度ベクトルを使って再量子化する。
+    - `IQ1_S` / `IQ1_M` / `TQ1_0` / `TQ2_0` / `Q1_0` 等の超低ビット対象テンソルは既定でコピー前に中断する
+      (`allow_unsafe_qtypes=False`)。BF16 元モデルに焼き込んでから `bake_and_quantize_singleshot` を使うことを推奨。
     """
     t0 = time.perf_counter()
     src = Path(src_gguf)
@@ -110,6 +117,27 @@ def bake_lora_inplace(
     merged = merge_tensors(*[load_lora_tensors(p, sc) for p, sc in entries])
     if not merged:
         raise GneError("BAD_ARGS", "LoRA に適用できるテンソルがありません")
+
+    # コピー前の高速事前検査: 対象テンソル存在・超低ビット型 (IQ1_S 等) の保護
+    fg_pre = FastGGUF(src_parts[0])
+    tmap_pre = {t.name: t for t in fg_pre.tensors}
+    missing_pre = [nm for nm in merged if nm not in tmap_pre]
+    if missing_pre:
+        del fg_pre, tmap_pre
+        raise GneError("BAD_ARGS", f"対象テンソルが GGUF に見つかりません: {', '.join(missing_pre[:5])}")
+    if not allow_unsafe_qtypes:
+        unsafe = [(nm, tmap_pre[nm].tensor_type.name) for nm in sorted(merged)
+                  if tmap_pre[nm].tensor_type.name in UNSAFE_INPLACE_QTYPES]
+        if unsafe:
+            sample = ", ".join(f"{nm}({qt})" for nm, qt in unsafe[:4])
+            del fg_pre, tmap_pre
+            raise GneError(
+                "BAKE_UNSAFE_QTYPE",
+                f"対象テンソルに超低ビット量子化型が含まれるため in-place 焼き込みを中断しました ({len(unsafe)} 件: {sample})",
+                "BF16/F16 モデルに焼き込んでから llama-quantize で一発量子化 (bake_and_quantize_singleshot / chips-v2 bake-quants) してください。"
+                "強制実行時のみ allow_unsafe_qtypes=True (--allow-unsafe-qtypes) を指定します。",
+            )
+    del fg_pre, tmap_pre
 
     im_map: dict[str, np.ndarray] = load_imatrix(imatrix_path) if imatrix_path not in (None, "") else {}
     orig_sizes = [p.stat().st_size for p in src_parts]
@@ -277,3 +305,126 @@ def _dequant_bytes(raw: bytes, q, shape: tuple[int, ...], orig_dtype: np.dtype) 
         return np.frombuffer(raw, dtype=orig_dtype).reshape(shape).astype(np.float32)
     arr = np.frombuffer(raw, dtype=np.uint8).reshape(shape)
     return dequantize(arr, q)
+
+
+def _check_high_precision_targets(src_gguf: Path, loras: list[tuple[Path, float]]) -> None:
+    """single-shot 焼き込み元が BF16 / F16 / F32 であることを事前確認する。"""
+    merged = merge_tensors(*[load_lora_tensors(p, sc) for p, sc in loras])
+    if not merged:
+        raise GneError("BAD_ARGS", "LoRA に適用できるテンソルがありません")
+    fg = FastGGUF(src_gguf)
+    tmap = {t.name: t for t in fg.tensors}
+    bad = []
+    for nm in sorted(merged):
+        t = tmap.get(nm)
+        if t is None:
+            del fg, tmap
+            raise GneError("BAD_ARGS", f"対象テンソルが元 GGUF に見つかりません: {nm}")
+        if t.tensor_type.name not in HIGH_PRECISION_QTYPES:
+            bad.append(f"{nm}({t.tensor_type.name})")
+    del fg, tmap
+    if bad:
+        raise GneError(
+            "BAD_ARGS",
+            f"single-shot 焼き込み元は BF16/F16/F32 が必要です (量子化済みテンソル検出: {', '.join(bad[:4])})",
+            "BF16 または F16 の元 GGUF を指定してください (量子化済みへの直接焼き込みは bake_lora_inplace を使用)",
+        )
+
+
+def bake_and_quantize_singleshot(
+    src_bf16_gguf: str | Path,
+    loras: list[str | tuple[str | Path, float]],
+    out_dir: str | Path,
+    quants: list[str],
+    *,
+    stem: str | None = None,
+    baked_bf16_path: str | Path | None = None,
+    imatrix_path: str | Path | None = None,
+    quantize_bin: str | Path | None = None,
+    threads: int | None = None,
+    min_kept_abort: float = 0.95,
+    compute_sha256: bool = True,
+    keep_bf16: bool = True,
+    extra_args: list[str] | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict:
+    """BF16/F16 元モデルに `W + dW` を高精度 (kept ≈ 1.0, delta=+0) で焼き込み、そこから各量子化型へ一発量子化する。
+
+    二重量子化誤差と IQ1_S 等の in-place 再量子化劣化を完全に回避するリリース用パイプライン。
+    """
+    t0 = time.perf_counter()
+    src = Path(src_bf16_gguf)
+    if not src.is_file():
+        raise GneError("FILE_NOT_FOUND", f"元 BF16/F16 GGUF がありません: {src}")
+    entries = parse_lora_specs(loras)
+    _check_high_precision_targets(src, entries)
+
+    q_list = [str(q).strip() for q in quants if str(q).strip()]
+    qbin: Path | None = None
+    if q_list:
+        if quantize_bin is not None:
+            qbin = Path(quantize_bin)
+            if not qbin.is_file():
+                raise GneError("FILE_NOT_FOUND", f"llama-quantize バイナリが見つかりません: {qbin}")
+        else:
+            found = shutil.which("llama-quantize")
+            if not found:
+                raise GneError("FILE_NOT_FOUND", "llama-quantize が PATH に見つかりません (--quantize-bin で指定してください)")
+            qbin = Path(found)
+
+    od = Path(out_dir)
+    od.mkdir(parents=True, exist_ok=True)
+    base_stem = stem or re.sub(r"[-_.](BF16|F16|F32)$", "", src.stem, flags=re.IGNORECASE)
+    bf16_dst = Path(baked_bf16_path) if baked_bf16_path is not None else (od / f"{base_stem}-BF16.gguf")
+
+    if progress:
+        progress(0, 1 + len(q_list), f"bake BF16 -> {bf16_dst.name}")
+    bf16_rep = bake_lora_inplace(
+        src,
+        entries,
+        bf16_dst,
+        in_place=False,
+        min_kept_abort=min_kept_abort,
+        compute_sha256=compute_sha256 and keep_bf16,
+    )
+
+    quant_reports: list[dict] = []
+    for idx, qname in enumerate(q_list, 1):
+        q_dst = od / f"{base_stem}-{qname}.gguf"
+        cmd = [str(qbin)]
+        if imatrix_path not in (None, ""):
+            cmd += ["--imatrix", str(imatrix_path)]
+        if extra_args:
+            cmd += [str(a) for a in extra_args]
+        cmd += [str(bf16_dst), str(q_dst), qname]
+        if threads is not None and int(threads) > 0:
+            cmd.append(str(int(threads)))
+        if progress:
+            progress(idx, 1 + len(q_list), f"quantize {qname} -> {q_dst.name}")
+        qt0 = time.perf_counter()
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not q_dst.is_file():
+            q_dst.unlink(missing_ok=True)
+            tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise GneError("QUANTIZE_FAILED", f"llama-quantize ({qname}) が失敗しました (rc={proc.returncode}): {tail}")
+        quant_reports.append({
+            "quant": qname,
+            "path": str(q_dst),
+            "bytes": q_dst.stat().st_size,
+            "sha256": _sha256_file(q_dst) if compute_sha256 else None,
+            "seconds": round(time.perf_counter() - qt0, 2),
+        })
+
+    if not keep_bf16 and q_list:
+        bf16_dst.unlink(missing_ok=True)
+        bf16_rep["removed_after_quant"] = True
+
+    return {
+        "src": str(src),
+        "out_dir": str(od),
+        "bf16": bf16_rep,
+        "quants": quant_reports,
+        "quantize_bin": str(qbin) if qbin is not None else None,
+        "imatrix": str(imatrix_path) if imatrix_path else None,
+        "seconds": round(time.perf_counter() - t0, 2),
+    }

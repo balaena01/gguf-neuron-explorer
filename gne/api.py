@@ -1167,7 +1167,7 @@ class Session:
     def gain(self, recipe: Recipe | list[str], out: str | Path, *, bake: bool = False, requant: str = "auto",
              via_f16: bool = False, imatrix: str | None = None, llama_quantize: str | None = None,
              strip_meta: bool = False, into: str | Path | None = None, lora_f16: bool = False,
-             name: str | None = None) -> dict:
+             name: str | None = None, orthonormalize: bool = False) -> dict:
         """gain ユニットを LoRA アダプタ GGUF(既定)か、W_up(ヘッドは W_O)を書き換えた GGUF(bake)に書き出す(§6.16、CHANGE-04 D)。
         ヘッドの方向成分の射影(proj、CHANGE-06)と鍵つきの書き込み(keyed、CHANGE-07)も同じ LoRA / 焼き込みに入れる
         (同じテンソルは A・B を連結。記録は gne.headproj と gne.keyed)。keyed を焼き込むときの requant の既定(auto)は
@@ -1207,7 +1207,8 @@ class Session:
         if recipe.proj_units:                            # CHANGE-06: ヘッドの方向成分の射影も同じ LoRA / 焼き込みに入れる
             from .headproj import ProjBuilder, layer_summary, proj_heads, proj_meta
             heads = proj_heads(recipe)
-            b = ProjBuilder(W, self.direction_set, direction_layer=recipe.direction_layer, correction=self.proj_correction_for(recipe))
+            b = ProjBuilder(W, self.direction_set, direction_layer=recipe.direction_layer,
+                            correction=self.proj_correction_for(recipe), orthonormalize=orthonormalize)
             ptens = b.tensors(heads, self.warn)
             extra_meta = {**proj_meta(heads, b), "proj_correction": self.proj_correction_label(recipe)}
             summary = layer_summary(W, heads, ptens)
@@ -4380,7 +4381,7 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
                         via_f16: bool = False, imatrix: str | None = None, llama_quantize: str | None = None,
                         verify: bool = False, contrast: str | Path | None = None, strip_meta: bool = False,
                         into: str | Path | None = None, lora_f16: bool = False, name: str | None = None,
-                        dry_run: bool = False) -> dict:
+                        dry_run: bool = False, orthonormalize: bool = False) -> dict:
         """CHANGE-06 E: proj のユニット(と gain)を LoRA(既定)か、残差に書き込む重み行列だけ量子化し直した GGUF に書き出す
         (gne gain と同じ経路)。鍵つきの書き込み(keyed、CHANGE-07)だけのレシピと、proj・keyed(・gain)を混ぜたレシピも受ける。
         requant を省くと q8_0、keyed を含むなら auto(テンソルごと: 元が Q8_0 なら Q8_0 のまま、それ以外は F16。Q8_0 のままでは
@@ -4429,7 +4430,7 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
             kb = self._keyed_bundle(recipe) if recipe.keyed_units else None
             d = bake_proj_split(self.weights, recipe, out, self.direction_set, requant=rq, warn=self.warn,
                                 extra=kb["tensors"] if kb else None, extra_meta={"keyed": kb["meta"]} if kb else None,
-                                correction=self.proj_correction_for(recipe))
+                                correction=self.proj_correction_for(recipe), orthonormalize=orthonormalize)
             d.update(kind="bake", requant=rq, recipe=recipe.to_dict(), proj_correction=self.proj_correction_label(recipe))
             if kb is not None:
                 d.update(keyed_layers=kb["layers"], keyed_rank=kb["rank"])
@@ -4438,7 +4439,7 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
         else:
             d = self.gain(recipe, out, bake=bake, requant="q8_0" if via_f16 else requant, via_f16=via_f16,
                           imatrix=imatrix, llama_quantize=llama_quantize, strip_meta=strip_meta, into=into, lora_f16=lora_f16,
-                          name=name)
+                          name=name, orthonormalize=orthonormalize)
         if verify:
             if not bake:
                 raise GneError("BAD_ARGS", "--verify は --bake と一緒に使います(焼き込み版と LoRA 版を比べる)")

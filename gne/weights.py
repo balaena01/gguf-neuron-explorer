@@ -120,8 +120,9 @@ class Weights:
         self.meta = self._read_meta()
         # 同じ層を 2 回実行する arch(sensenova_loop): 2 回目の層の名前で、重みを持つ層のテンソルを引けるようにする(loop.py)。
         # 2 回目の名前を持つ llama.cpp(回ごとの名前)を使うときは、per_visit_names を立てる(LoRA の名前を写し替えない)
-        from .loop import plan_of
+        from .loop import elastic_plan_of, plan_of
         self.loop = plan_of(self.field, self.meta.arch)
+        self.elastic_loop = elastic_plan_of(self.field, self.meta.arch)
         # Inkling 2(inkling.py): 層の並びだけを読む。重みの中身を読む処理(ニューロン・専門家・ヘッド・出力層)は止める
         from .inkling import plan_of as inkling_plan_of
         self.inkling = inkling_plan_of(self.field, self.meta.arch)
@@ -268,6 +269,9 @@ class Weights:
             out.append(f"層 {lp.lo1}〜{lp.lo2 - 1} を 2 回続けて実行します(実行順の層 {lp.lo2}〜{lp.hi2 - 1} は、層 {lp.lo1}〜{lp.lo2 - 1} の"
                        "重みをもう一度使う 2 回目)。重みの書き換え(LoRA・焼き込み)は両方の回に効きます。各回の中では残差が 2 本の流れなので、"
                        "残差は 2 本の平均で読みます")
+        if self.elastic_loop is not None:
+            elp = self.elastic_loop
+            out.append(f"{elp.summary()}。繰り返しブロック blk.{elp.rec_start}〜{elp.rec_end - 1} への LoRA・焼き込みは全 K ループに共有適用されます")
         try:
             qtype = GGMLQuantizationType[m.ffn_down_qtype]
             if not dequantizable(qtype):

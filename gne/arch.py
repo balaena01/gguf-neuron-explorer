@@ -57,6 +57,8 @@ class LayerInfo:
     post_norm_mixer: str = ""
     post_norm_ffn: str = ""
     post_norm_kind: str = ""
+    # 弾性 K-loop (dory2 など): "input" / "recurrent" / "output" (通常は "")
+    segment: str = ""
 
 
 @dataclass
@@ -71,6 +73,7 @@ class ArchInfo:
     loop: dict | None = None   # 同じ層を 2 回実行する arch の対応(loop.LoopPlan.to_dict)。ふつうは None
     mhc_streams: int = 0       # 繰り返しの各回の中の残差の本数(sensenova_loop は 2)
     inkling: dict | None = None   # Inkling 2 の層の並びと実行順の段(inkling.InklingPlan.to_dict)。ふつうは None
+    elastic_loop: dict | None = None  # 弾性 K-loop (dory2 等: loop.ElasticLoopPlan.to_dict)。ふつうは None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -190,18 +193,22 @@ def arch_info(weights) -> ArchInfo:
             # Inkling 2: llama.cpp のグラフ(src/models/inkling2.cpp)は sigmoid で選び、選んだ重みを正規化する(メタデータには無い)
             routing, norm = "sigmoid_topk", True
         lp = getattr(weights, "loop", None)
+        elp = getattr(weights, "elastic_loop", None)
         pn_mix, pn_ffn, pn_kind = post_norms(arch, names)
         layers.append(LayerInfo(L, mixer, nh, nkv, ffn, n_ff, n_exp, used, n_shexp,
                                 "post_ffw_norm.weight" in ts, hd, writer if wt is not None else None, outs,
                                 bias, routing, None if norm is None or not ffn.startswith("moe") else bool(norm),
                                 top_k if mixer == "attention" and _per_layer(compress, L) else 0, has("ple_"),
                                 lp.visit(L) if lp is not None else 0, lp.stored(L) if lp is not None else L,
-                                pn_mix, pn_ffn, pn_kind))
+                                pn_mix, pn_ffn, pn_kind,
+                                elp.segment(L) if elp is not None and 0 <= L < elp.n_stored else ""))
     side = max([sheet_side(li) for li in layers] + [1])
     lp = getattr(weights, "loop", None)
+    elp = getattr(weights, "elastic_loop", None)
     return ArchInfo(arch, m.n_layer, m.n_embd, m.n_vocab, layers, side, int(get(f"{arch}.hyper_connection.count", 0) or 0),
                     lp.to_dict() if lp is not None else None, int(get(f"{arch}.mhc.streams", 0) or 0) if lp is not None else 0,
-                    _ink_arch(weights, ink) if ink is not None else None)
+                    _ink_arch(weights, ink) if ink is not None else None,
+                    elp.to_dict() if elp is not None else None)
 
 
 def _ink_arch(weights, ink) -> dict:
