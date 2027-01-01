@@ -358,7 +358,8 @@ class _FakeSession:
         _write_mini_lora(Path(out), tens)
 
 
-def test_run_chips_v2_two_stage_and_early_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["auto", "ava"])
+def test_run_chips_v2_two_stage_and_early_stop(tmp_path, monkeypatch, mode):
     # merge_lora_files の write_lora_tensors を軽量 GGUFWriter に差し替え (実 weights なしで検証)
     import gne.ablate as ablate_mod
 
@@ -395,11 +396,14 @@ def test_run_chips_v2_two_stage_and_early_stop(tmp_path, monkeypatch):
     wd = tmp_path / "run_full"
     cfg = ChipsV2Config(max_stages=2, probe_scales=(1.0, 3.0, 5.0), probe_questions=10,
                         samples_per_question=4, min_within_questions=15)
+    cfg.stage2_mode = mode
     st = run_chips_v2(sess, spec, work_dir=wd, name="muse-test", judge_fn=fake_judge, generate_fn=fake_gen, cfg=cfg)
     assert len(st["stages"]) == 2
     assert st["stages"][0]["select_layer"] == 27 and st["stages"][0]["scale"] == 3.0
     assert st["stages"][1]["select_layer"] == 33 and st["stages"][1]["scale"] == 1.0
-    assert st["stages"][1]["within"]["n_within_questions"] == 20
+    used = "ava" if mode == "ava" else "within"
+    assert st["stages"][1]["stage2_used"] == used
+    assert st["stages"][1][used]["n_within_questions"] == 20
     assert st["merged"]["max_rank"] == 2
     assert st["merged"]["ranks"] == {"blk.26.attn_output.weight": 2, "blk.28.ffn_down.weight": 1}
 

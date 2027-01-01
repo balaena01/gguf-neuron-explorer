@@ -69,6 +69,16 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def nv_scale(tensors, name):
+    t = tensors.get(name.removesuffix(".weight") + ".scale")
+    if t is None or t.tensor_type.name != "F32" or t.n_bytes != 4:
+        raise GneError("BAD_ARGS", f"{name}: NVFP4 には単一の F32 .scale が必要です")
+    value = float(t.data.item())
+    if not np.isfinite(value) or value <= 0:
+        raise GneError("BAD_ARGS", f"{name}: NVFP4 .scale が不正です")
+    return value
+
+
 def bake_lora_inplace(
     src_gguf: str | Path,
     loras: list[str | tuple[str | Path, float]],
@@ -78,6 +88,12 @@ def bake_lora_inplace(
     in_place: bool = False,
     min_kept_abort: float = 0.35,
     allow_unsafe_qtypes: bool = False,
+    gsq_rco: bool = False,
+    skip_types: tuple[str, ...] = (),
+    bf16_source: str | Path | None = None,
+    bf16_cache: str | Path | None = None,
+    threads: int = 1,
+    expected_oids: list[str] | None = None,
     compute_sha256: bool = True,
     progress: Callable[[int, int, str], None] | None = None,
 ) -> dict:
@@ -125,6 +141,29 @@ def bake_lora_inplace(
     if missing_pre:
         del fg_pre, tmap_pre
         raise GneError("BAD_ARGS", f"対象テンソルが GGUF に見つかりません: {', '.join(missing_pre[:5])}")
+    if not 1 <= threads <= 256 or not np.isfinite(min_kept_abort):
+        raise GneError("BAD_ARGS", "threads または min_kept が不正です")
+    if expected_oids and (in_place or len(expected_oids) != len(dst_parts) or not compute_sha256):
+        raise GneError("BAD_ARGS", "OID 照合は別名出力で各 shard に SHA-256 を指定してください")
+    if not in_place and any(dp.exists() for dp in dst_parts):
+        raise GneError("BAD_ARGS", "焼き込み先には未使用のパスを指定してください")
+    skip = {x.upper().strip() for x in skip_types}
+    if gsq_rco:
+        skip.update(("IQ1_S", "Q2_0"))
+    skipped = {}
+    for nm in list(merged):
+        qname = tmap_pre[nm].tensor_type.name
+        if qname in skip:
+            skipped[nm] = qname
+            del merged[nm]
+        elif qname == "NVFP4":
+            nv_scale(tmap_pre, nm)
+    if not merged:
+        raise GneError("BAD_ARGS", "全テンソルがスキップ対象です")
+    bf = {}
+    if bf16_source:
+        from .bf16_source import reference_tensors
+        bf = reference_tensors(bf16_source, merged, bf16_cache, fg_pre.values.get("general.architecture"))
     if not allow_unsafe_qtypes:
         unsafe = [(nm, tmap_pre[nm].tensor_type.name) for nm in sorted(merged)
                   if tmap_pre[nm].tensor_type.name in UNSAFE_INPLACE_QTYPES]
@@ -148,8 +187,9 @@ def bake_lora_inplace(
         dst_parts[0].parent.mkdir(parents=True, exist_ok=True)
         try:
             for sp, dp in zip(src_parts, dst_parts, strict=True):
-                shutil.copyfile(sp, dp)
-                created_dsts.append(dp)
+                with sp.open("rb") as fsrc, dp.open("xb") as fdst:
+                    created_dsts.append(dp)
+                    shutil.copyfileobj(fsrc, fdst, length=16 << 20)
         except Exception:
             for dp in created_dsts:
                 dp.unlink(missing_ok=True)
@@ -187,33 +227,31 @@ def bake_lora_inplace(
 
             im = im_map.get(name)
             scale_updated = False
+            old_scale = nv_scale(tmap, name) if scale_t is not None else 1.0
+            stock = W_raw * old_scale if scale_t is not None else W_raw
+            W_orig_ref = dequantize(bf[name].data, bf[name].tensor_type) if bf else stock
+            if W_orig_ref.shape != dW.shape:
+                raise GneError("BAD_ARGS", f"{name}: BF16 と LoRA の形状が異なります")
+            W_target_ref = W_orig_ref + dW
+            if not np.isfinite(W_target_ref).all():
+                raise GneError("BAD_ARGS", f"{name}: 非有限値")
+            new_scale = old_scale
             if scale_t is not None:
-                old_scale = float(np.asarray(scale_t.data, dtype=np.float32).reshape(-1)[0])
-                W_orig_ref = W_raw * old_scale
-                W_target_ref = W_orig_ref + dW
                 peak = float(np.max(np.abs(W_target_ref)))
-                new_scale = max(old_scale, peak / (NVFP4_MAX_ABS * NVFP4_HEADROOM))
-                W_store_target = W_target_ref / new_scale
-                new_bytes = quantize(W_store_target, q, imatrix=im)
-                if len(new_bytes) != t.n_bytes:
-                    raise GneError("INTERNAL", f"{name}: 量子化サイズ {len(new_bytes)} != 元サイズ {t.n_bytes}")
-                W_chk = _dequant_bytes(new_bytes, q, raw_data.shape, raw_data.dtype) * new_scale
-                patches_by_shard.setdefault(k, []).append((t.data_offset, new_bytes))
-                if new_scale != old_scale:
-                    sc_bytes = np.array([new_scale], dtype=np.float32).tobytes()
-                    if len(sc_bytes) != scale_t.n_bytes:
-                        raise GneError("INTERNAL", f"{scale_name}: scale サイズ不一致")
-                    sk = shard_idx[Path(scale_t._mm.filename).resolve()]
-                    patches_by_shard.setdefault(sk, []).append((scale_t.data_offset, sc_bytes))
-                    scale_updated = True
-            else:
-                W_orig_ref = W_raw
-                W_target_ref = W_raw + dW
-                new_bytes = quantize(W_target_ref, q, imatrix=im)
-                if len(new_bytes) != t.n_bytes:
-                    raise GneError("INTERNAL", f"{name}: 量子化サイズ {len(new_bytes)} != 元サイズ {t.n_bytes}")
-                W_chk = _dequant_bytes(new_bytes, q, raw_data.shape, raw_data.dtype)
-                patches_by_shard.setdefault(k, []).append((t.data_offset, new_bytes))
+                new_scale = float(np.float32(max(old_scale, peak / (NVFP4_MAX_ABS * NVFP4_HEADROOM))))
+            stored = W_target_ref / new_scale if scale_t is not None else W_target_ref
+            new_bytes = quantize(stored, q, imatrix=im, threads=threads)
+            if len(new_bytes) != t.n_bytes:
+                raise GneError("INTERNAL", f"{name}: 再量子化サイズ不一致")
+            W_chk = _dequant_bytes(new_bytes, q, raw_data.shape, raw_data.dtype) * new_scale
+            rel = float(np.linalg.norm(W_chk - W_target_ref) / (np.linalg.norm(W_target_ref) + 1e-12))
+            if scale_t is not None and not rel <= 0.25:
+                raise GneError("BAD_ARGS", f"{name}: NVFP4 復元誤差が過大です ({rel:.3g})")
+            patches_by_shard.setdefault(k, []).append((t.data_offset, new_bytes))
+            if new_scale != old_scale:
+                sk = shard_idx[Path(scale_t._mm.filename).resolve()]
+                patches_by_shard.setdefault(sk, []).append((scale_t.data_offset, np.float32(new_scale).tobytes()))
+                scale_updated = True
 
             diff = W_chk - W_orig_ref
             dw_sq = float(np.sum(dW * dW))
@@ -230,6 +268,10 @@ def bake_lora_inplace(
                 "used_imatrix": im is not None,
                 "has_scale": scale_t is not None,
                 "scale_updated": scale_updated,
+                "scale": new_scale if scale_t is not None else None,
+                "old_scale": old_scale if scale_t is not None else None,
+                "relative_l2": rel,
+                "kept_vs_stock": float(np.sum((W_chk-stock)*dW) / (dw_sq+1e-12)) if bf else kept,
             }
             if is_split:
                 stat["shard"] = dst_parts[k].name
@@ -259,6 +301,11 @@ def bake_lora_inplace(
                 f.flush()
                 os.fsync(f.fileno())
 
+        if any(st["has_scale"] for st in tensor_stats):
+            saved = {t.name: t for t in FastGGUF(dst_parts[0]).tensors}
+            for stat in tensor_stats:
+                if stat["has_scale"] and nv_scale(saved, stat["tensor"]) != stat["scale"]:
+                    raise GneError("INTERNAL", f"{stat['tensor']}: scale の読み戻し不一致")
         new_sizes = [p.stat().st_size for p in dst_parts]
         for dp, ns, osz in zip(dst_parts, new_sizes, orig_sizes, strict=True):
             if ns != osz:
@@ -266,7 +313,12 @@ def bake_lora_inplace(
         new_total = sum(new_sizes)
 
         shas = [_sha256_file(p) for p in dst_parts] if compute_sha256 else None
+        if expected_oids and shas != [oid.removeprefix("sha256:").lower() for oid in expected_oids]:
+            raise GneError("BAD_ARGS", "LFS SHA-256 が一致しません")
         out = {
+            "route": "bf16" if bf else "stock",
+            "skipped": skipped,
+            "verified_oids": bool(expected_oids),
             "src": str(src_parts[0]),
             "dst": str(dst_parts[0]),
             "bytes": new_total,

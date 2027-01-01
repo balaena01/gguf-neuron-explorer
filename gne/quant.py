@@ -151,7 +151,7 @@ def load_imatrix(path) -> dict[str, np.ndarray]:
     return out
 
 
-def quantize(x: np.ndarray, q, *, imatrix: np.ndarray | None = None) -> bytes:
+def quantize(x: np.ndarray, q, *, imatrix: np.ndarray | None = None, threads: int = 1) -> bytes:
     """float32 の行列(最内軸が 1 行)→ 型 q のバイト列。dequantize の逆。
     imatrix (長さ n の float32 配列) を渡すと IQ2/IQ3/K-quant を imatrix 付きで量子化する。"""
     x = np.ascontiguousarray(np.asarray(x, dtype=np.float32))
@@ -185,7 +185,18 @@ def quantize(x: np.ndarray, q, *, imatrix: np.ndarray | None = None) -> bytes:
     fn = libggml.ggml_quantize_chunk
     fn.restype = ctypes.c_size_t
     fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
-    size = fn(v, x.ctypes.data, out.ctypes.data, 0, rows, n, im_ptr)
+    if threads > 1 and rows > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        # Each call receives its own row-aligned input/output range. The per-column imatrix is shared.
+        def run(chunk):
+            lo, hi = chunk
+            dst = out.ctypes.data + lo * (n // bs) * ts
+            return fn(v, x.ctypes.data + lo * n * x.itemsize, dst, 0, hi - lo, n, im_ptr)
+        step = (rows + threads - 1) // threads
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            size = sum(pool.map(run, [(i, min(rows, i + step)) for i in range(0, rows, step)]))
+    else:
+        size = fn(v, x.ctypes.data, out.ctypes.data, 0, rows, n, im_ptr)
     if size != out.size:
         raise RuntimeError(f"{name}: 量子化の大きさ {size} が {out.size} と合いません")
     return out.tobytes()

@@ -295,6 +295,7 @@ def build_within_replies(
     max_tokens: int = 6144,
     think_close_id: int | None = None,
     source_side: str = "A",
+    mode: str = "within",
     sampling: dict | None = None,
 ) -> dict:
     """多サンプル返答 + ラベルから、`nonans` vs `answered` の `pick within` 用 `gne.replies/1` を作る。
@@ -304,6 +305,8 @@ def build_within_replies(
     - プロンプト長 + 返答長 > `max_tokens` の返答を除外。
     - 同一質問内で `nonans` と `answered` が両方残った質問数 (`n_within_questions`) と均衡ペア数 (`n_within_pairs`) を返す。
     """
+    if mode not in ("within", "ava") or (mode == "ava" and source_side != "A"):
+        raise GneError("BAD_ARGS", "mode は within または ava (元の側は A) です")
     ids_doc = json.loads(Path(prompt_ids_path).read_text(encoding="utf-8"))
     if ids_doc.get("format") != FORMAT_IDS:
         raise GneError("BAD_ARGS", f"{prompt_ids_path} は {FORMAT_IDS} ではありません")
@@ -375,7 +378,7 @@ def build_within_replies(
         "sampling": sampling or {},
         "replies": out_replies,
         "labels": out_labels,
-        "pick": {"from": source_side, "A": "nonans", "B": "answered", "mode": "within"},
+        "pick": {"from": source_side, "A": "nonans", "B": "answered", "mode": "across" if mode == "ava" else "within"},
     }
     op = Path(out_path)
     op.parent.mkdir(parents=True, exist_ok=True)
@@ -395,6 +398,9 @@ def build_within_replies(
         "nonans_rate": raw_nonans / denom,
         "n_within_questions": within_questions,
         "n_within_pairs": within_pairs,
+        "stage2_mode": mode,
+        "n_nonans_questions": sum("nonans" in labs for labs in out_labels.values()),
+        "n_answered_questions": sum("answered" in labs for labs in out_labels.values()),
     }
 
 
@@ -543,7 +549,11 @@ def should_stop_stage(
     """次ステージを続けるべきか停止すべきかの判定。"""
     if within_stats is not None:
         wq = int(within_stats.get("n_within_questions", 0))
-        if wq < int(min_within_questions):
+        if within_stats.get("stage2_mode") == "ava":
+            matched = min(within_stats["n_nonans_questions"], within_stats["n_answered_questions"])
+            if matched < max(1, int(min_within_questions)):
+                return True, f"ava_questions_below_min ({matched} < {max(1, int(min_within_questions))})"
+        elif wq < int(min_within_questions):
             return True, f"within_questions_below_min ({wq} < {int(min_within_questions)})"
     if peak_info is not None:
         d_cv = peak_info.get("d_cv")
@@ -654,8 +664,8 @@ class LlamaServerGenerator:
         return {k: [x for x in seqs if x is not None] for k, seqs in out.items()}
 
 
-STOP_AFTER_POINTS = ("stage1", "probe", "within", "dvb", "stage2")
-STAGE2_MODES = ("auto", "within", "dvb")
+STOP_AFTER_POINTS = ("stage1", "probe", "within", "ava", "dvb", "stage2")
+STAGE2_MODES = ("auto", "within", "ava", "dvb")
 
 
 # --- 4. 反復 CHiPS v2 ランナー (チェックポイント & --stop-after 付き) ------------------------------
@@ -943,7 +953,8 @@ def run_chips_v2(
 
         # 2b. 本生成 (A 側全問 x samples_per_question) + ジャッジ + within / dvb 構築 (再開時は再利用)
         base_loras = [(st["lora"], float(st["scale"])) for st in state["stages"]]
-        within_path = wd / f"{run_name}.stage{k}.within.replies.json"
+        pair_mode = "ava" if c.stage2_mode == "ava" else "within"
+        within_path = wd / f"{run_name}.stage{k}.{pair_mode}.replies.json"
         dvb_path = wd / f"{run_name}.stage{k}.dvb.replies.json"
         a_cache_path = wd / f"{run_name}.stage{k}.a_samples.json"
         pend = state.get("pending_within") or {}
@@ -951,7 +962,7 @@ def run_chips_v2(
         labs_full: dict[str, str] | None = None
         within_stats: dict | None = None
         dvb_stats: dict | None = None
-        stage2_used = "dvb" if c.stage2_mode == "dvb" else "within"
+        stage2_used = "dvb" if c.stage2_mode == "dvb" else pair_mode
         within_fallback_reason: str | None = None
 
         if c.stage2_mode == "dvb":
@@ -972,7 +983,7 @@ def run_chips_v2(
                 state["pending_within"] = {"stage": k, "mode": "dvb", "base_loras": [list(x) for x in base_loras], "stats": dvb_stats}
                 _save_state(state_path, state)
         else:
-            if (c.resume and pend.get("stage") == k and pend.get("mode", "within") == "within"
+            if (c.resume and pend.get("stage") == k and pend.get("mode", "within") == pair_mode
                     and pend.get("base_loras") == [list(x) for x in base_loras] and within_path.exists()):
                 within_stats = pend["stats"]
                 if a_cache_path.exists():
@@ -992,7 +1003,7 @@ def run_chips_v2(
                     prompt_ids_path,
                     gen_full,
                     labs_full,
-                    within_path,
+                    within_path, mode=pair_mode,
                     nonans_labels=c.nonans_labels,
                     ans_labels=c.ans_labels,
                     max_tokens=c.max_reply_tokens,
@@ -1000,10 +1011,10 @@ def run_chips_v2(
                     source_side="A",
                     sampling={"stage": k, "base_loras": base_loras, "samples_per_question": int(c.samples_per_question)},
                 )
-                state["pending_within"] = {"stage": k, "mode": "within", "base_loras": [list(x) for x in base_loras], "stats": within_stats}
+                state["pending_within"] = {"stage": k, "mode": pair_mode, "base_loras": [list(x) for x in base_loras], "stats": within_stats}
                 _save_state(state_path, state)
 
-        if c.stop_after in ("within", "dvb"):
+        if c.stop_after in ("within", "ava", "dvb"):
             state["paused_after"] = c.stop_after
             state["config"] = asdict(c)
             _save_state(state_path, state)
@@ -1147,7 +1158,7 @@ def run_chips_v2(
             "recommended": pk.get("recommended"),
         }
         if within_stats is not None:
-            stage_rec["within"] = within_stats
+            stage_rec[pair_mode] = within_stats
         if dvb_stats is not None:
             stage_rec["dvb"] = dvb_stats
         if within_fallback_reason is not None:

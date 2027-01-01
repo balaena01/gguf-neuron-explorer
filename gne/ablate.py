@@ -212,8 +212,16 @@ def write_lora_tensors(weights, tensors: dict[str, tuple[np.ndarray, np.ndarray]
         return (int(parts[1]) if parts[0] == "blk" else -1, n)
     for tname in sorted(tensors, key=order):
         A, B = tensors[tname]
-        w.add_tensor(f"{tname}.lora_a", np.ascontiguousarray(A, dtype=dtype))
-        w.add_tensor(f"{tname}.lora_b", np.ascontiguousarray(B, dtype=dtype))
+        stored_a = np.ascontiguousarray(A, dtype=dtype)
+        stored_b = np.ascontiguousarray(B, dtype=dtype)
+        if (stored_a.ndim == stored_b.ndim == 2 and stored_a.shape[0] == stored_b.shape[1]
+                and not tname.startswith("token_embd.")):
+            dead = np.flatnonzero(~np.any(stored_a, axis=1) | ~np.any(stored_b, axis=0))
+            if dead.size:
+                import warnings
+                warnings.warn(f"{tname}: LoRA のゼロランク {dead.tolist()}", RuntimeWarning, stacklevel=2)
+        w.add_tensor(f"{tname}.lora_a", stored_a)
+        w.add_tensor(f"{tname}.lora_b", stored_b)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

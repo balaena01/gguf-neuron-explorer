@@ -941,9 +941,57 @@ def eval_cmd(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, unit: Op
                                                         help="keyed: 読む例 even / odd / all(既定は鍵の作成と反対側)"),
              keyed_match: bool = typer.Option(True, "--keyed-match/--no-keyed-match",
                                               help="keyed: 方式の比較で add・gain・proj の大きさを、書き込みたい位置で keyed にそろえる(省くと速い)"),
+             kld: Optional[Path] = typer.Option(None, "--kld", help="4 分野 KLD。未編集 B 側の prompt_ids / replies JSON"),
+             tool_probes: Optional[Path] = typer.Option(None, "--tool-probes", help="ツール終端確率。未使用の検証用 probe を含む JSON"),
+             kld_max_len: int = typer.Option(512, "--kld-max-len"),
+             baseline: Optional[Path] = typer.Option(None, "--baseline", help="KLD 用の元 GGUF。--model に編集済み GGUF"),
+             candidate_lora: Optional[list[str]] = typer.Option(None, "--candidate-lora", help="--model の元 GGUF に当てる PATH[:SCALE]"),
+             mini18: bool = typer.Option(False, "--mini18", help="Mini-18。プログラム実行 2 問は別途採点"),
+             quality_items: Optional[Path] = typer.Option(None, "--quality-items", help="同一条件で生成する設問 JSON"),
+             quality_limit: Optional[int] = typer.Option(None, "--quality-limit", help="Mini-18 は 6000、ほかは 8192"),
+             quality_out: Optional[Path] = typer.Option(None, "--quality-out", help="比較・採点に使用する評価 JSON の出力先"),
              yes: bool = _YES):
     """副作用チェック: 倍率ごとに能力(exact / format)・ppl・言語の混入・性格の変化量を測り、配布可の倍率を示す(§6.14)。"""
+    if mini18 or quality_items:
+        if quality_limit is None:
+            quality_limit = 6000 if mini18 else 8192
+        if c.n_ctx == 4096 and quality_limit >= c.n_ctx:
+            c.n_ctx = quality_limit + 2048
     s = holder["session"] = c.session()
+    if kld or tool_probes or mini18 or quality_items:
+        from .inplace_bake import parse_lora_specs
+        from .chips_quality import generate_rows, quality_items as load_items
+        from .chips_kld import screen, screen_baked
+        if any((unit, recipe, ablate, compare_ablation, alloc, suite, items, doses, compare_methods, reasoning_tokens)):
+            raise GneError("BAD_ARGS", "CHiPS の評価モードは通常の eval と別に実行してください")
+        if int(bool(kld or tool_probes)) + int(mini18) + int(bool(quality_items)) != 1:
+            raise GneError("BAD_ARGS", "KLD、Mini-18、設問 JSON は別に実行してください")
+        if quality_out and quality_out.exists():
+            raise GneError("BAD_ARGS", "評価出力が既に存在します")
+        loras = [(str(p), v) for p, v in parse_lora_specs(candidate_lora)] if candidate_lora else None
+        if kld or tool_probes:
+            if bool(baseline) == bool(loras):
+                raise GneError("BAD_ARGS", "--baseline または --candidate-lora の片方を指定してください")
+            opts = dict(traces=_chips_doc(kld) if kld else None, tools=_chips_doc(tool_probes) if tool_probes else None,
+                        max_len=kld_max_len, loras=loras)
+            if baseline:
+                with c.session(model=baseline) as base:
+                    result = screen_baked(base, s, **opts)
+            else:
+                result = screen(s.engine, s.engine, **opts)
+            return _chips_result(dict(domains=result), quality_out)
+        if baseline:
+            raise GneError("BAD_ARGS", "生成評価はモデル別に実行して chips-v2 compare で比較します")
+        from .mini18 import questions
+        tests = questions() if mini18 else load_items(_chips_doc(quality_items))
+        rows = list(generate_rows(s, tests, limit=quality_limit, thinking=thinking, effort=reasoning_effort, loras=loras))
+        result = dict(rows=rows)
+        if mini18:
+            pending = [r["id"] for r in rows if r["passed"] is None]
+            result.update(passed=sum(r["passed"] is True for r in rows), graded=len(rows)-len(pending), pending=pending)
+        return _chips_result(result, quality_out)
+    if baseline or candidate_lora or quality_out:
+        raise GneError("BAD_ARGS", "--kld / --tool-probes / --mini18 / --quality-items を指定してください")
     if compare_ablation:
         if unit or recipe or ablate:
             raise GneError("BAD_ARGS", "--compare-ablation はレシピ(--recipe / --unit / --ablate)と一緒には使えません")
@@ -3733,6 +3781,7 @@ def heads_writes(c: Common, holder: dict,
                  b_orth_ridge: float = typer.Option(10.0, "--b-orth-ridge", help="--proj-mode b_orth の Ridge 正則化 λ(既定 10.0)"),
                  subspace_rank: int = typer.Option(1, "--subspace-rank", help="射影部分空間のランク(既定 1)"),
                  subspace_scale: float = typer.Option(0.7, "--subspace-scale", help="副方向の消去倍率(既定 0.7)"),
+                 finish_stats: bool = typer.Option(False, "--finish-stats", help="CHiPS 仕上げ用のヘッド統計を .writes.npz に追加 (last / answer のみ)"),
                  protect_think: bool = typer.Option(False, "--protect-think/--no-protect-think", help="</think> 直前の活性を B 側保護空間へ追加する"),
                  show: int = typer.Option(30, "--show")):
     """全部の部品(注意ヘッド・線形注意のヘッド・MLP のニューロン)を、方向への書き込みの量で順位づけする。質問 1 問につき 1 回流すだけで、
@@ -3747,7 +3796,7 @@ def heads_writes(c: Common, holder: dict,
                        loop_direction=loop_direction, save_q=save_q, score_mode=score_mode,
                        post_norm_writes=post_norm_writes, balanced_kinds=balanced_kinds, proj_mode=proj_mode,
                        b_orth_ridge=b_orth_ridge, subspace_rank=subspace_rank, subspace_scale=subspace_scale,
-                       protect_think=protect_think)
+                       finish_stats=finish_stats, protect_think=protect_think)
     ts = d.get("totals_share") or {}
     lines = [f"{d['path']}(選ぶ層 L{d['select_layer']}、A {d['n']['A']} 問・B {d['n']['B']} 問、A−B の差 {d['gap']:.2f}、{d['seconds']:.0f} 秒)",
              "部品: " + "・".join(f"{KIND_JA[k]} {n}" for k, n in d["n_units"].items() if n)
@@ -5319,7 +5368,7 @@ def chips_v2_run_cmd(
     server_url: Optional[str] = typer.Option(None, "--server-url", help="生成に使う llama-server URL (例 http://127.0.0.1:8080)"),
     max_stages: int = typer.Option(2, "--max-stages", help="最大ステージ数 (既定 2)"),
     positions: str = typer.Option("reasoning", "--positions", help="方向抽出・評価の位置 (既定 reasoning。reasoning_head:32 等も可)"),
-    stage2_mode: str = typer.Option("auto", "--stage2-mode", help="Stage 2 の軸抽出モード: auto (within→不足/低S/N時 dvb へフォールバック) / within / dvb"),
+    stage2_mode: str = typer.Option("auto", "--stage2-mode", help="Stage 2 の軸抽出モード: auto (within→不足/低S/N時 dvb へフォールバック) / within / ava (A 側の質問を横断) / dvb"),
     unit_kinds: str = typer.Option("heads,layers", "--unit-kinds", help="対象部品の種類 (既定 heads,layers)"),
     n_units: str = typer.Option("12,6", "--n-units", help="比較する組サイズ (カンマ区切り、既定 12,6)"),
     verify_top: int = typer.Option(64, "--verify-top", help="確かめる部品数の目安 (既定 64)"),
@@ -5333,7 +5382,7 @@ def chips_v2_run_cmd(
     samples: int = typer.Option(4, "--samples", help="Stage 2 本生成の 1 問あたりサンプル数 (既定 4)"),
     stage_scales: Optional[str] = typer.Option(None, "--stage-scales", help="ステージ倍率の手動指定 (例 1=5.0,2=1.0)"),
     final_scale: float = typer.Option(1.0, "--final-scale", help="最終ステージの既定倍率 (既定 1.0)"),
-    stop_after: Optional[str] = typer.Option(None, "--stop-after", help="裁量確認で一時停止する地点: stage1 / probe / within / stage2"),
+    stop_after: Optional[str] = typer.Option(None, "--stop-after", help="裁量確認で一時停止する地点: stage1 / probe / within / ava / dvb / stage2"),
     stage1_replies: Optional[Path] = typer.Option(None, "--stage1-replies", help="Stage 1 に使う外部 gne.replies/1 (任意)"),
     bake_out: Optional[Path] = typer.Option(None, "--bake-out", help="最終統合後に同サイズ焼き込みする出力 GGUF (任意)"),
     imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="--bake-out 時に使う imatrix GGUF (任意)"),
@@ -5411,6 +5460,115 @@ def chips_v2_run_cmd(
     return st, "\n".join(lines), 0
 
 
+def _chips_doc(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _chips_result(data, out=None):
+    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("x", encoding="utf-8") as f:
+            f.write(text + "\n")
+    return data, text, 0
+
+
+@gne_command(chips_v2_app, "capture", "chips-v2 capture")
+def chips_capture(c: Common, holder: dict,
+                  src: Path = typer.Option(..., "--src", help="編集対象の LoRA"),
+                  probes: Path = typer.Option(..., "--probes", help="train と benign を含む校正用 JSON"),
+                  out: Path = typer.Option(..., "--out", "-o", help="出力 NPZ"),
+                  include_ffn: bool = typer.Option(False, "--include-ffn")):
+    """元の GGUF からツール閉じ直前と良性応答の入力活性を採取する。"""
+    import numpy as np
+    from .chips_finish import capture_close
+    s = holder["session"] = c.session()
+    arrays = capture_close(s, src, _chips_doc(probes), include_ffn=include_ffn)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("xb") as f:
+        np.savez(f, **arrays)
+    return _chips_result(dict(path=str(out), shapes={k: list(v.shape) for k, v in arrays.items()}))
+
+
+@gne_command(chips_v2_app, "finish", "chips-v2 finish")
+def chips_finish(c: Common, holder: dict,
+                 src: Path = typer.Option(..., "--src"),
+                 out: Path = typer.Option(..., "--out", "-o"),
+                 stats: Optional[Path] = typer.Option(None, "--stats", help="ヘッド別 ben / diff と position を持つ NPZ"),
+                 keep: Optional[list[str]] = typer.Option(None, "--keep", help="層:残すヘッド数。複数指定可"),
+                 protect_diff: float = typer.Option(1., "--protect-diff"),
+                 ffn_scale: float = typer.Option(1., "--ffn-scale"),
+                 activations: Optional[Path] = typer.Option(None, "--activations", help="capture の出力 NPZ"),
+                 include_ffn: bool = typer.Option(False, "--include-ffn"),
+                 ridge: float = typer.Option(0.015, "--ridge"),
+                 cap: float = typer.Option(0.22, "--cap")):
+    """既存 LoRA のヘッド選別、FFN 倍率調整、ツール終端補正。元ファイルは保持する。"""
+    from contextlib import ExitStack
+    import numpy as np
+    from .chips_finish import finish_lora
+    targets = {}
+    for value in keep or []:
+        if not re.fullmatch(r"\d+:\d+", value):
+            raise GneError("BAD_ARGS", "--keep は 層:残すヘッド数 です")
+        layer, n = map(int, value.split(":"))
+        if layer in targets:
+            raise GneError("BAD_ARGS", "--keep の層が重複しています")
+        targets[layer] = n
+    with ExitStack() as stack:
+        def load(p):
+            return stack.enter_context(np.load(p, allow_pickle=False)) if p else None
+        d = finish_lora(src, out, stats=load(stats), keep=targets, protect_diff=protect_diff,
+                        ffn_scale=ffn_scale, activations=load(activations), include_ffn=include_ffn,
+                        ridge=ridge, cap=cap)
+    return _chips_result(d)
+
+
+@gne_command(chips_v2_app, "compare", "chips-v2 compare")
+def chips_compare(c: Common, holder: dict, stock: Path = typer.Option(..., "--stock"),
+                  edit: Path = typer.Option(..., "--edit"),
+                  full: bool = typer.Option(False, "--dev120", help="A90・B30 の全 ID と採点を必須にする"),
+                  out: Optional[Path] = typer.Option(None, "--out", "-o")):
+    """同条件の評価結果を ID で照合し、長さ・打ち切り・判定の変化を集計する。"""
+    from .chips_quality import compare_rows
+    return _chips_result(compare_rows(_chips_doc(stock)["rows"], _chips_doc(edit)["rows"], full=full), out)
+
+
+@gne_command(chips_v2_app, "blind", "chips-v2 blind")
+def chips_blind(c: Common, holder: dict, stock: Path = typer.Option(..., "--stock"),
+                edit: Path = typer.Option(..., "--edit"), out: Path = typer.Option(..., "--out"),
+                key: Path = typer.Option(..., "--key")):
+    """誤前提テスト用に回答順を設問ごとに無作為化し、別ファイルに対応表を保存する。"""
+    from .chips_quality import blind
+    if key.resolve() == out.resolve() or out.exists() or key.exists():
+        raise GneError("BAD_ARGS", "未使用の別々のパスを指定してください")
+    sheet, mapping = blind(_chips_doc(stock)["rows"], _chips_doc(edit)["rows"])
+    _chips_result(mapping, key)
+    _chips_result(sheet, out)
+    return _chips_result(dict(sheet=str(out), count=len(sheet)))
+
+
+@gne_command(chips_v2_app, "grade", "chips-v2 grade")
+def chips_grade(c: Common, holder: dict, stock: Path = typer.Option(..., "--stock"),
+                edit: Path = typer.Option(..., "--edit"), sheet: Path = typer.Option(..., "--sheet"),
+                key: Path = typer.Option(..., "--key"), marks: Path = typer.Option(..., "--marks"),
+                judges: int = typer.Option(1, "--judges"), out: Optional[Path] = typer.Option(None, "--out")):
+    """採点確定後に対応表を復元し、誤前提の訂正・正前提の誤否定・有用性を別集計する。"""
+    from .chips_quality import grade
+    return _chips_result(grade(_chips_doc(stock)["rows"], _chips_doc(edit)["rows"],
+                               _chips_doc(sheet), _chips_doc(key), _chips_doc(marks), judges=judges), out)
+
+
+@gne_command(chips_v2_app, "basalt", "chips-v2 basalt")
+def chips_basalt(c: Common, holder: dict, src: Path = typer.Option(..., "--src", help="元の単一ファイル Basalt v2"),
+                 stock: Path = typer.Option(..., "--stock", help="元 NVFP4 GGUF"),
+                 edit: Path = typer.Option(..., "--edit", help="編集済み NVFP4 GGUF"),
+                 lora: Path = typer.Option(..., "--lora", help="差し替えるテンソル名を取得する LoRA"),
+                 name: str = typer.Option(..., "--name"), out: Path = typer.Option(..., "--out", "-o")):
+    """NVFP4 の重みとスケールを Basalt v2 用に並べ替え、逆変換で検証する。"""
+    from .basalt import repack
+    return _chips_result(repack(src, stock, edit, lora, out, name))
+
+
 @gne_command(chips_v2_app, "within", "chips-v2 within")
 def chips_v2_within_cmd(c: Common, holder: dict,
                         prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
@@ -5421,6 +5579,7 @@ def chips_v2_within_cmd(c: Common, holder: dict,
                         ans: str = typer.Option("answered", "--ans", help="answered 側ラベル (カンマ区切り)"),
                         max_tokens: int = typer.Option(6144, "--max-tokens", help="プロンプト+返答の最大トークン長"),
                         think_close_id: Optional[int] = typer.Option(None, "--think-close-id", help="思考閉じトークン ID (未指定時はフィルタなし)"),
+                        mode: str = typer.Option("within", "--mode", help="within (同一質問) / ava (A 側の質問を横断)"),
                         source_side: str = typer.Option("A", "--source-side", help="元の側 (既定 A)")):
     """多サンプル返答 + ラベルから Stage 2 用の同一質問ペア (pick within) gne.replies/1 を作る。"""
     from .chips_v2 import build_within_replies
@@ -5433,9 +5592,9 @@ def chips_v2_within_cmd(c: Common, holder: dict,
     d = build_within_replies(
         prompt_ids, samples, labels_map, out,
         nonans_labels=nonans_t, ans_labels=ans_t,
-        max_tokens=max_tokens, think_close_id=think_close_id, source_side=source_side,
+        max_tokens=max_tokens, think_close_id=think_close_id, source_side=source_side, mode=mode,
     )
-    txt = (f"{d['path']} (within {d['n_within_questions']} 問 / {d['n_within_pairs']} ペア, "
+    txt = (f"{d['path']} ({mode} nonans={d['n_nonans_questions']} answered={d['n_answered_questions']}, within {d['n_within_questions']} 問 / {d['n_within_pairs']} ペア, "
            f"judged={d['n_judged']}/{d['n_total']}, nonans_rate={d['nonans_rate']:.1%}, "
            f"unclosed={d['n_unclosed']}, too_long={d['n_too_long']})")
     return d, txt, 0
@@ -5522,13 +5681,21 @@ def chips_v2_bake_cmd(c: Common, holder: dict,
                       out: Optional[Path] = typer.Option(None, "--out", "-o", help="出力先 GGUF (--in-place でない場合は必須)"),
                       imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="imatrix GGUF ファイル (IQ2/IQ3/K-quant 用)"),
                       in_place: bool = typer.Option(False, "--in-place", help="元 GGUF を直接上書きする"),
+                      gsq_rco: bool = typer.Option(False, "--gsq-rco", help="IQ1_S と Q2_0 を温存"),
+                      skip_types: str = typer.Option("", "--skip-types", help="温存する型をカンマ区切りで指定"),
+                      bf16_source: Optional[str] = typer.Option(None, "--bf16-source", help="Route B の元 BF16 GGUF または HTTPS URL"),
+                      bf16_cache: Optional[Path] = typer.Option(None, "--bf16-cache", help="Range キャッシュ"),
+                      threads: int = typer.Option(1, "--threads"),
+                      expected_oids: Optional[list[str]] = typer.Option(None, "--lfs-oid", help="照合する SHA-256。分割時は shard 順"),
                       min_kept: float = typer.Option(0.35, "--min-kept", help="edit_kept の中断下限 (既定 0.35)"),
                       allow_unsafe_qtypes: bool = typer.Option(False, "--allow-unsafe-qtypes", help="IQ1_S 等の超低ビット対象テンソルでも強制実行する"),
                       report: Optional[Path] = typer.Option(None, "--report", help="焼き込みレポート JSON の保存先")):
     """複数 LoRA を 1 パス統合し、exact same-size (delta=+0) で GGUF へ焼き込む (NVFP4 .scale・imatrix・IQ1_S 保護対応)。"""
     from .inplace_bake import bake_lora_inplace
     d = bake_lora_inplace(src, lora, out, imatrix_path=imatrix, in_place=in_place,
-                          min_kept_abort=min_kept, allow_unsafe_qtypes=allow_unsafe_qtypes)
+                          min_kept_abort=min_kept, allow_unsafe_qtypes=allow_unsafe_qtypes,
+                          gsq_rco=gsq_rco, skip_types=tuple(x.strip() for x in skip_types.split(",") if x.strip()),
+                          bf16_source=bf16_source, bf16_cache=bf16_cache, threads=threads, expected_oids=expected_oids)
     if report is not None:
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")

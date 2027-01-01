@@ -148,7 +148,7 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                     candidate_layers: list[int] | None = None, loop_direction: str = "first",
                     keep_q: bool = False, score_mode: str = "raw", post_norm_writes: bool = False,
                     protect_think: bool = False, subspace_rank: int = 1, out_ctx: dict | None = None,
-                    progress=None, _stack=None) -> tuple[dict, dict]:
+                    finish_stats: bool = False, progress=None, _stack=None) -> tuple[dict, dict]:
     """部品ごとの書き込み(と層ごとの更新のベクトル)を測る。戻り値 (まとめ, 保存する配列)。candidate_layers を渡すと、
     順位に入れる部品をその層のものに絞る(層ごとの更新のベクトルは全部の層で測る)。loop_direction は unit_layers。
     keep_q なら、質問ごと・層ごとの更新(注意の出力全体と MLP の出力全体)も q_* の配列で返す(gne heads geometry の材料。
@@ -172,6 +172,8 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     if not 1 <= S <= n_layer - 2:
         raise GneError("BAD_ARGS", f"選ぶ層は 1〜{n_layer - 2} です(L{S})")
     kinds = tuple(kinds)
+    if finish_stats and positions not in ("last", "answer"):
+        raise GneError("BAD_ARGS", "--finish-stats の測定位置は last または answer のみです")
     sc = Scorer(session, ds, cs, layers=[S], positions=positions, subset=subset, max_examples=max_examples)
     sides_iv = side_interventions(session, cs) if cs.has_recipes else {"A": (None, None), "B": (None, None)}
     plan = getattr(w, "loop", None)
@@ -468,6 +470,9 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         rms = float(np.sqrt(np.mean(y_ref * y_ref) + _pn_eps(w)))
         return (r_vec * g_pn) / max(rms, 1e-6)
 
+    finishing = {}
+    if finish_stats:
+        finishing["position"] = np.asarray("prompt_end" if positions == "last" else "final_answer")
     rows_h = []                                        # (層, 番号, 種類, a_own, b_own, a_sel, b_sel, var_b_sel)
     hq = {"A": [], "B": []}
     layer_attn_var_b: dict[int, float] = {}
@@ -478,6 +483,12 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         r_eff = _eff_dir(L, "mixer", r)
         li = arch.layers[L]
         U = (r_eff @ builder.W(L)).reshape(li.n_head, li.head_dim)
+        compute_risk = finish_stats and kind_of_layer(session, L) == "attn"
+        if compute_risk:
+            from .chips_finish import head_stats
+            W = builder.W(L)
+            benign_norm = np.zeros(li.n_head)
+            writes = {side: np.zeros(li.n_head) for side in "AB"}
         own = {s: np.zeros((nq[s], li.n_head)) for s in "AB"}
         sel = {s: np.zeros((nq[s], li.n_head)) for s in "AB"}
         for V in visits_of(session, L):
@@ -486,12 +497,20 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
             for s in "AB":
                 X = stack(s, "mx", V).reshape(nq[s], li.n_head, li.head_dim)
                 q = (X * U[None]).sum(axis=2)
+                if compute_risk:
+                    signal, energy = head_stats(X, W, q, benign=s == "B")
+                    writes[s] += signal
+                    if s == "B":
+                        benign_norm += energy
                 own[s] += q
                 if V <= S:
                     sel[s] += q * cs_
         for V in visits_of(session, L):
             if V < len(cos_sel):
                 cos_sel[V] = cs_ if np.isnan(cos_sel[V]) else cos_sel[V]
+        if compute_risk:
+            finishing[f"L{L}_attn_ben"] = benign_norm.astype(np.float32)
+            finishing[f"L{L}_attn_diff"] = (writes["A"] - writes["B"]).astype(np.float32)
         k = kind_of_layer(session, L)
         var_b_h = np.var(sel["B"], axis=0) if nq["B"] > 1 else np.zeros(li.n_head)
         layer_attn_var_b[L] = float(np.var(sel["B"].sum(axis=1))) if nq["B"] > 1 else 0.0
@@ -637,6 +656,7 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         "layer_stored": np.array([w.stored(L) for L in exec_layers], np.int32),
         "cos_to_select": cos_sel, "check_attn_rel": chk_attn, "check_mlp_rel": chk_mlp, "check_layer_rel": chk_layer,
         "select_layer": np.int32(S), "gap": np.float32(gap), "n_a": np.int32(nq["A"]), "n_b": np.int32(nq["B"]),
+        **finishing,
         **{f"upd_{k}": v for k, v in upd.items()},
         "head_layer": np.array([x[0] for x in rows_h], np.int32), "head_index": np.array([x[1] for x in rows_h], np.int32),
         "head_kind": np.array([x[2] for x in rows_h]),

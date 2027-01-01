@@ -2,6 +2,8 @@
 
 `gne mcp` のツール(または `gne ... --json`、`gne.api`)を使うエージェント向け。ツールの使い方ではなく、**何を見て、どう判断するか**を書く(設計書 §6.13 (e))。数値の根拠は `docs/verification.md` と `docs/measurements.md`。
 
+CHiPS の編集後は [仕上げと品質確認](chips-v3.md) を参照。思考トレースは KLD で評価する。ヘッド選別の統計にはプロンプト末尾か最終回答だけを使う。短いプローブで絞った後、焼き込み済み Q8_0 で全設問と通常の `gne eval` を確認する。
+
 ## 1. まず全体を見る
 
 1. `model_overview` で、層ごとに何があるか(coverage)を見る。`rho`(残差ノルム)・`act_stats`・`logit_lens`(計算済みのニューロン数)・`steer_lens`・`sweep_runs`・`directions`。

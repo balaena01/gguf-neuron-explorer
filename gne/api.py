@@ -3605,7 +3605,7 @@ class Session:
                      top_q: int = 256, loop_direction: str = "first", save_q: bool = False,
                      score_mode: str = "raw", post_norm_writes: bool = False, balanced_kinds: bool = False,
                      proj_mode: str = "plain", b_orth_ridge: float = 10.0, subspace_rank: int = 1,
-                     subspace_scale: float = 0.7, protect_think: bool = False) -> dict:
+                     subspace_scale: float = 0.7, protect_think: bool = False, finish_stats: bool = False) -> dict:
         """全部の部品(注意ヘッド・線形注意のヘッド・MLP のニューロン。kinds に layers を足すと層の書き込み全体も)を、方向への
         書き込みの量で順位づけし、上位を 1 個ずつ
         s=1 で射影して(verify_mode ablate なら止めて)確かめる(gne/unitwrites.py)。結果は <root>/heads/<model_id>/<name>.writes.json
@@ -3627,7 +3627,7 @@ class Session:
                                       top_q=top_q, loop_direction=loop_direction, keep_q=bool(save_q),
                                       score_mode=score_mode, post_norm_writes=post_norm_writes,
                                       protect_think=protect_think, subspace_rank=subspace_rank,
-                                      out_ctx=ctx, progress=self.progress)
+                                      out_ctx=ctx, finish_stats=finish_stats, progress=self.progress)
         qarr = {k: arrays.pop(k) for k in [k for k in arrays if k.startswith("q_")]}   # .writes.npz の形は変えない
         if qarr:                                       # 質問の文を引くための対照集合(geometry が同じものか sha で確かめる)
             src = Path(contrast).resolve() if contrast else ds.meta.get("source")
