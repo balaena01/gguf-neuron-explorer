@@ -996,6 +996,7 @@ def _par_experts(t, A, B, n_exp: int, rows: int, cols: int, slab: int, edited: d
         for e, jk, r in ex.map(one, todo):
             raw_e = np.asarray(r["raw"], dtype=np.uint8)
             if raw_e.nbytes != slab:
+                from .steer import GneError
                 raise GneError("INTERNAL", f"{t.name}: 専門家 {e} の大きさ {raw_e.nbytes} が元の {slab} と違います")
             edited[e] = raw_e.reshape(-1)
             w, g = r["want"], r["got"]

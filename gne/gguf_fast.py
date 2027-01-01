@@ -51,7 +51,10 @@ class FastTensor:
 
     @property
     def data(self) -> np.ndarray:
-        np_dims = tuple(reversed(self.shape))
+        dims = list(self.shape)
+        while len(dims) > 1 and dims[-1] == 1:
+            dims.pop()
+        np_dims = tuple(reversed(dims))
         dt = _TENSOR_NP.get(self.tensor_type)
         if dt is None:
             raw = self._mm[self.data_offset:self.data_offset + self.n_bytes]

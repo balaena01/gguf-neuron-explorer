@@ -23,6 +23,24 @@ Progress = Callable[[int, int, str], None]
 Positions = Literal["all", "last", "assistant"]
 
 
+def read_spec_text(text: str, p: Path) -> dict:
+    """対照集合のファイルの中身。.json は JSON として読む(YAML で読むと、サロゲートペアの \\uXXXX\\uXXXX が 1 文字にならず、
+    トークン化で落ちる)。ほかは YAML。"""
+    if p.suffix.lower() == ".json":
+        import json
+        try:
+            d = json.loads(text)
+        except ValueError as ex:
+            raise GneError("BAD_CONTRAST", f"{p} を JSON として読めません: {ex}") from ex
+    else:
+        d = yaml.safe_load(text)
+    if d is None:
+        return {}
+    if not isinstance(d, dict):
+        raise GneError("BAD_CONTRAST", f"{p}: 対照集合は表(name・user_prompts・system_a / system_b …)です")
+    return d
+
+
 @dataclass
 class ContrastSet:
     """対照集合。A(目標)と B(中立)の 2 つの状態で質問を読ませる。ふつうは両側で同じ user_prompts を読み、
@@ -84,7 +102,7 @@ class ContrastSet:
         if not p.exists():
             raise GneError("FILE_NOT_FOUND", f"対照プロンプト集 {p} がありません")
         text = p.read_text(encoding="utf-8")
-        d = yaml.safe_load(text) or {}
+        d = read_spec_text(text, p)
         ra, rb = d.get("recipe_a"), d.get("recipe_b")
         up, ua, ub = d.get("user_prompts"), d.get("prompts_a"), d.get("prompts_b")
         for key, v in (("user_prompts", up), ("prompts_a", ua), ("prompts_b", ub)):

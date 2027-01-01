@@ -31,15 +31,25 @@ class ExtraQuant:
     name: str
 
 
+# 同梱 libggml より新しい GGUF に現れる型の最小フォールバック: {type_id: (name, block_size, type_size)}
+# 例: Hy4.1-flash の 00002-of-00002.gguf (Engram テーブル per_layer_token_embd.weight) は GGML_TYPE_F8_E4M3 = 43
+_FALLBACK_QUANTS: dict[int, tuple[str, int, int]] = {
+    43: ("F8_E4M3", 1, 1),
+}
+
+
 def qtype_of(n: int):
     """GGUF の型番号 → GGMLQuantizationType か ExtraQuant。"""
     try:
         return GGMLQuantizationType(n)
     except ValueError:
         name = libggml.ggml_type_name(n)
-        if not name:
-            raise ValueError(f"未知の量子化型 {n}(同梱の llama.cpp より新しい GGUF の可能性)") from None
-        return ExtraQuant(n, name.decode().upper())
+        if name:
+            return ExtraQuant(n, name.decode().upper())
+        fb = _FALLBACK_QUANTS.get(int(n))
+        if fb is not None:
+            return ExtraQuant(int(n), fb[0])
+        raise ValueError(f"未知の量子化型 {n}(同梱の llama.cpp より新しい GGUF の可能性)") from None
 
 
 def _value(q) -> int:
@@ -50,7 +60,14 @@ def block_sizes(q) -> tuple[int, int]:
     """(ブロックの要素数, ブロックのバイト数)。"""
     if q in GGML_QUANT_SIZES:
         return GGML_QUANT_SIZES[q]
-    return int(libggml.ggml_blck_size(_value(q))), int(libggml.ggml_type_size(_value(q)))
+    v = _value(q)
+    # libggml が知らない型番号に ggml_blck_size/ggml_type_size を呼ぶと範囲外読み出しになるため先に確認する
+    if libggml.ggml_type_name(v):
+        return int(libggml.ggml_blck_size(v)), int(libggml.ggml_type_size(v))
+    fb = _FALLBACK_QUANTS.get(v)
+    if fb is not None:
+        return fb[1], fb[2]
+    raise ValueError(f"未知の量子化型 {v}(block_sizes を解決できません)")
 
 
 def byte_shape(np_dims: tuple[int, ...], q) -> tuple[int, ...]:
@@ -94,8 +111,49 @@ def dequantize(raw: np.ndarray, q) -> np.ndarray:
     return out.reshape(*raw.shape[:-1], k)
 
 
-def quantize(x: np.ndarray, q) -> bytes:
-    """float32 の行列(最内軸が 1 行)→ 型 q のバイト列。dequantize の逆。imatrix の要る型(IQ 系の一部)は断る。"""
+def load_imatrix(path) -> dict[str, np.ndarray]:
+    """GGUF 形式の imatrix ファイル (llama-imatrix / Unsloth `imatrix_unsloth.gguf_file`) を読み込み、
+    `{テンソル名: in_sum2 / counts (float32 1D)}` を返す。"""
+    from pathlib import Path
+    from gguf import GGUFReader
+
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"imatrix ファイルがありません: {p}")
+    r = GGUFReader(str(p))
+    sums: dict[str, np.ndarray] = {}
+    cnts: dict[str, np.ndarray] = {}
+    for t in r.tensors:
+        if t.name.endswith(".in_sum2"):
+            sums[t.name[:-8]] = np.array(t.data, dtype=np.float32).reshape(-1)
+        elif t.name.endswith(".counts"):
+            cnts[t.name[:-7]] = np.array(t.data, dtype=np.float32).reshape(-1)
+    out: dict[str, np.ndarray] = {}
+    for name, s in sums.items():
+        c_arr = cnts.get(name)
+        if c_arr is None or c_arr.size == 0:
+            out[name] = np.ascontiguousarray(s, dtype=np.float32)
+            continue
+        nc = int(c_arr.size)
+        if nc == 1:
+            c = float(c_arr[0])
+            out[name] = np.ascontiguousarray((s / c) if c > 0.0 else np.ones_like(s), dtype=np.float32)
+        elif s.size % nc == 0:
+            ne0 = s.size // nc
+            vals = s.reshape(nc, ne0).copy()
+            for j in range(nc):
+                cj = float(c_arr[j])
+                vals[j] = (vals[j] / cj) if cj > 0.0 else 1.0
+            out[name] = np.ascontiguousarray(vals.reshape(-1), dtype=np.float32)
+        else:
+            c = float(c_arr[0])
+            out[name] = np.ascontiguousarray((s / c) if c > 0.0 else np.ones_like(s), dtype=np.float32)
+    return out
+
+
+def quantize(x: np.ndarray, q, *, imatrix: np.ndarray | None = None) -> bytes:
+    """float32 の行列(最内軸が 1 行)→ 型 q のバイト列。dequantize の逆。
+    imatrix (長さ n の float32 配列) を渡すと IQ2/IQ3/K-quant を imatrix 付きで量子化する。"""
     x = np.ascontiguousarray(np.asarray(x, dtype=np.float32))
     name = getattr(q, "name", str(q))
     if name == "F32":
@@ -107,8 +165,8 @@ def quantize(x: np.ndarray, q) -> bytes:
     v = _value(q)
     libggml.ggml_quantize_requires_imatrix.restype = ctypes.c_bool
     libggml.ggml_quantize_requires_imatrix.argtypes = [ctypes.c_int]
-    if libggml.ggml_quantize_requires_imatrix(v):
-        raise NotImplementedError(f"量子化型 {name} は imatrix なしでは量子化できません")
+    if imatrix is None and libggml.ggml_quantize_requires_imatrix(v):
+        raise NotImplementedError(f"量子化型 {name} は imatrix なしでは量子化できません (--imatrix を指定してください)")
     if v not in _inited:
         libggml.ggml_quantize_init(v)
         _inited.add(v)
@@ -116,11 +174,18 @@ def quantize(x: np.ndarray, q) -> bytes:
     rows, n = x.reshape(-1, x.shape[-1]).shape
     if n % bs:
         raise ValueError(f"{name}: 行の長さ {n} がブロック {bs} の倍数ではありません")
+    im_ptr = None
+    im_arr = None
+    if imatrix is not None:
+        im_arr = np.ascontiguousarray(np.asarray(imatrix, dtype=np.float32)).reshape(-1)
+        if im_arr.size != n:
+            raise ValueError(f"{name}: imatrix の長さ {im_arr.size} が行の長さ {n} と合いません")
+        im_ptr = im_arr.ctypes.data
     out = np.empty(rows * (n // bs) * ts, dtype=np.uint8)
     fn = libggml.ggml_quantize_chunk
     fn.restype = ctypes.c_size_t
     fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
-    size = fn(v, x.ctypes.data, out.ctypes.data, 0, rows, n, None)
+    size = fn(v, x.ctypes.data, out.ctypes.data, 0, rows, n, im_ptr)
     if size != out.size:
         raise RuntimeError(f"{name}: 量子化の大きさ {size} が {out.size} と合いません")
     return out.tobytes()

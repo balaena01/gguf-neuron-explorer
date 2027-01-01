@@ -71,7 +71,7 @@ def effort_choices(template: str | None) -> list[str] | None:
     m = re.search(r"effort_map\s*=\s*\{([^}]*)\}", template)
     if m:
         return re.findall(r"[\"']([\w-]+)[\"']\s*:", m.group(1))
-    m = re.search(r"reasoning_effort\w*\s+not\s+in\s+\(([^)]*)\)", template)   # Qwen3 の形(Bonsai 2.5: xhigh / medium / low)
+    m = re.search(r"(?:reasoning_)?effort\w*\s+not\s+in\s+[\(\[]([^\)\]]*)[\)\]]", template)   # Qwen3 (Bonsai 2.5) / Mistral v15 (NemoChonk)
     return re.findall(r"[\"']([\w-]+)[\"']", m.group(1)) if m else []
 
 

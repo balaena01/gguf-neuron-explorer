@@ -61,8 +61,8 @@ class ProjHead:
         return (self.layer, self.head, self.kind if self.expert is None else f"neuron@E{self.expert}")
 
 
-WHOLE = ("attn", "ffn")                          # 層の書き込み全体の射影(v0.8.1)
-TENSOR_KIND = {"head": "head", "attn": "head", "neuron": "neuron", "ffn": "neuron"}   # 書き込む行列(ヘッドと同じ / ニューロンと同じ)
+WHOLE = ("attn", "ffn", "shexp", "latent")       # 層の書き込み全体の射影(v0.8.1 + MoE shared/latent exit)
+TENSOR_KIND = {"head": "head", "attn": "head", "neuron": "neuron", "ffn": "neuron", "shexp": "shexp", "latent": "latent"}
 PROJ_MODES = ("plain", "b_orth")                 # plain = 従来の無条件射影 / b_orth = B 側入力に直交抑制する閉形式 Ridge 射影
 
 
@@ -211,11 +211,194 @@ def head_direction(ds, L: int, direction_layer: str = "own") -> tuple[np.ndarray
     return (r / float(np.linalg.norm(r))).astype(np.float32), src
 
 
+def qr_orthonormalize(vectors: list[np.ndarray] | np.ndarray, *, tol: float = 1e-6) -> tuple[np.ndarray, list[int]]:
+    """複数方向ベクトルを 2 パス修正 Gram-Schmidt (QR) で正規直交化する。
+    互いに相関する軸(例: last と reasoning_head:32)の重複引き算・過反転を防ぐ。
+    戻り値: (Q (n_embd, k) float64, 採用された元インデックスのリスト)。"""
+    vecs = [np.asarray(v, dtype=np.float64).reshape(-1) for v in vectors]
+    if not vecs:
+        raise GneError("BAD_ARGS", "qr_orthonormalize: 方向ベクトルが空です")
+    dim = vecs[0].shape[0]
+    qs: list[np.ndarray] = []
+    kept: list[int] = []
+    for idx, v in enumerate(vecs):
+        if v.shape[0] != dim:
+            raise GneError("BAD_ARGS", f"qr_orthonormalize: 次元不一致 ({v.shape[0]} != {dim})")
+        n0 = float(np.linalg.norm(v))
+        if n0 < tol:
+            continue
+        u = v / n0
+        # 2 パス再直交化で数値精度 (< 1e-12) を確保
+        for _ in range(2):
+            for q in qs:
+                u = u - float(q @ u) * q
+        nu = float(np.linalg.norm(u))
+        if nu < tol:
+            continue
+        qs.append(u / nu)
+        kept.append(idx)
+    if not qs:
+        return np.zeros((dim, 0), dtype=np.float64), []
+    return np.stack(qs, axis=1), kept
+
+
+def masked_subspace_proj_ab(
+    W: np.ndarray,
+    directions: list[np.ndarray] | np.ndarray,
+    scales: float | list[float] = 1.0,
+    *,
+    col_idx: np.ndarray | list[int] | None = None,
+    orthonormalize: bool = True,
+    tol: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """重み行列 W (n_embd, n_in) の指定列 (col_idx; None なら全列) に対し、複数方向の部分空間射影 LoRA (A, B) を作る。
+    orthonormalize=True のときは QR 正規直交化により (I - Q diag(s) Q^T) W を厳密構成し、未選択列は A[:, j] == 0 を保証する。"""
+    W64 = np.asarray(W, dtype=np.float64)
+    if W64.ndim != 2:
+        raise GneError("BAD_ARGS", f"masked_subspace_proj_ab: W は 2 次元配列が必要です ({W64.shape})")
+    n_embd, n_in = W64.shape
+    if isinstance(directions, np.ndarray) and directions.ndim == 1:
+        dir_list = [directions]
+    else:
+        dir_list = [np.asarray(d, dtype=np.float64).reshape(-1) for d in directions]
+    if not dir_list:
+        raise GneError("BAD_ARGS", "masked_subspace_proj_ab: directions が空です")
+    if isinstance(scales, (int, float, np.floating, np.integer)):
+        s_list = [float(scales)] * len(dir_list)
+    else:
+        s_list = [float(x) for x in scales]
+        if len(s_list) != len(dir_list):
+            raise GneError("BAD_ARGS", f"scales の長さ ({len(s_list)}) が directions ({len(dir_list)}) と一致しません")
+
+    if orthonormalize and len(dir_list) > 1:
+        Q, kept = qr_orthonormalize(dir_list, tol=tol)
+        s_eff = np.array([s_list[i] for i in kept], dtype=np.float64)
+    else:
+        qs, kept_s = [], []
+        for d, sc in zip(dir_list, s_list, strict=True):
+            nd = float(np.linalg.norm(d))
+            if nd >= tol:
+                qs.append(d / nd)
+                kept_s.append(sc)
+        Q = np.stack(qs, axis=1) if qs else np.zeros((n_embd, 0), dtype=np.float64)
+        s_eff = np.array(kept_s, dtype=np.float64)
+
+    r = Q.shape[1]
+    A = np.zeros((r, n_in), dtype=np.float32)
+    B = (-Q).astype(np.float32)
+    if r == 0:
+        return A, B
+    if col_idx is None:
+        A[:] = (s_eff[:, None] * (Q.T @ W64)).astype(np.float32)
+    else:
+        idx = np.asarray(col_idx, dtype=np.int64).reshape(-1)
+        if idx.size > 0:
+            if int(idx.min()) < 0 or int(idx.max()) >= n_in:
+                raise GneError("BAD_ARGS", f"col_idx が範囲外です (0..{n_in - 1})")
+            A[:, idx] = (s_eff[:, None] * (Q.T @ W64[:, idx])).astype(np.float32)
+    return A, B
+
+
+def select_benign_protected_neurons(
+    diff_write: np.ndarray,
+    benign_energy: np.ndarray | None = None,
+    *,
+    top_k: int | None = None,
+    top_frac: float = 0.02,
+    b_cap_pct: float = 97.0,
+    min_diff: float = 0.0,
+) -> dict:
+    """無害高エネルギーハブニューロンを保護しつつ、拒否書き込み差 (diff_write = wa - wb) 上位 k 個の FFN ニューロンを選ぶ。
+    ultra-surgical CHiPS (例: 上位 1〜3% ニューロン, b_cap_pct=97.0) 用。"""
+    dw = np.asarray(diff_write, dtype=np.float64).reshape(-1)
+    n_ff = dw.size
+    if n_ff == 0:
+        raise GneError("BAD_ARGS", "select_benign_protected_neurons: diff_write が空です")
+    be = None
+    if benign_energy is not None:
+        be = np.asarray(benign_energy, dtype=np.float64).reshape(-1)
+        if be.size != n_ff:
+            raise GneError("BAD_ARGS", f"benign_energy の長さ ({be.size}) が diff_write ({n_ff}) と一致しません")
+
+    if top_k is not None:
+        k = max(0, min(int(top_k), n_ff))
+    else:
+        if not 0.0 < float(top_frac) <= 1.0:
+            raise GneError("BAD_ARGS", f"top_frac は (0, 1] です ({top_frac!r})")
+        k = max(1, min(n_ff, int(round(n_ff * float(top_frac)))))
+
+    pos_mask = dw > float(min_diff)
+    cap_val: float | None = None
+    if be is not None and 0.0 < float(b_cap_pct) < 100.0:
+        cap_val = float(np.percentile(be, float(b_cap_pct)))
+        eligible = pos_mask & (be <= cap_val)
+    else:
+        eligible = pos_mask
+
+    # 無保護時の上位 k と比べて B 保護で弾かれたハブ数も記録する
+    raw_pos_idx = np.flatnonzero(pos_mask)
+    raw_top = raw_pos_idx[np.argsort(-dw[raw_pos_idx])[:k]] if (k > 0 and raw_pos_idx.size > 0) else np.array([], dtype=np.int64)
+    n_blocked = int(np.sum(~eligible[raw_top])) if (cap_val is not None and raw_top.size > 0) else 0
+
+    elig_idx = np.flatnonzero(eligible)
+    if k == 0 or elig_idx.size == 0:
+        chosen = np.array([], dtype=np.int64)
+    else:
+        order = np.argsort(-dw[elig_idx], kind="mergesort")
+        chosen = elig_idx[order[:k]].astype(np.int64)
+
+    pos_total = float(dw[pos_mask].sum()) if pos_mask.any() else 0.0
+    sel_sum = float(dw[chosen].sum()) if chosen.size > 0 else 0.0
+    be_total = float(be.sum()) if be is not None else 0.0
+    be_sel = float(be[chosen].sum()) if (be is not None and chosen.size > 0) else 0.0
+
+    return {
+        "indices": chosen,
+        "n_total": int(n_ff),
+        "n_selected": int(chosen.size),
+        "frac_selected": float(chosen.size / n_ff),
+        "b_cap_pct": float(b_cap_pct) if cap_val is not None else None,
+        "b_cap_value": cap_val,
+        "n_blocked_by_b_cap": n_blocked,
+        "diff_share": float(sel_sum / pos_total) if pos_total > 1e-12 else 0.0,
+        "b_energy_share": float(be_sel / be_total) if (be is not None and be_total > 1e-12) else None,
+        "top_diff_max": float(dw[chosen[0]]) if chosen.size > 0 else 0.0,
+        "top_diff_min": float(dw[chosen[-1]]) if chosen.size > 0 else 0.0,
+    }
+
+
+def build_surgical_ffn_units(
+    layer: int,
+    diff_write: np.ndarray,
+    direction: str,
+    *,
+    benign_energy: np.ndarray | None = None,
+    s: float = 1.0,
+    top_k: int | None = None,
+    top_frac: float = 0.02,
+    b_cap_pct: float = 97.0,
+    min_diff: float = 0.0,
+) -> tuple[list[ProjHead], dict]:
+    """B 保護付きトップ k% FFN ニューロン群を ProjHead リストとして返す。
+    ProjBuilder.tensors(units) に渡すと同一 (layer, direction) は単一の rank-1 LoRA に自動で畳み込まれる。"""
+    sel = select_benign_protected_neurons(
+        diff_write, benign_energy,
+        top_k=top_k, top_frac=top_frac, b_cap_pct=b_cap_pct, min_diff=min_diff,
+    )
+    units = [
+        ProjHead(int(layer), int(n), float(s), str(direction), kind="neuron")
+        for n in sel["indices"]
+    ]
+    stats = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in sel.items()}
+    stats.update({"layer": int(layer), "direction": str(direction), "s": float(s)})
+    return units, stats
+
+
 class ProjBuilder:
     """r̂ᵀW(層・方向ごと)と残差に書き込む重み行列 W(層ごと、少数だけ)を覚えておき、LoRA の行列を何度も作る(因果・配分のループ用)。"""
 
     def __init__(self, weights, directions: DirSource | dict, *, direction_layer: str = "own", keep_w: int = 2,
-                 correction: bool = True, proj_mode: str = "plain",
+                 correction: bool = True, orthonormalize: bool = False, proj_mode: str = "plain",
                  b_inputs: dict[tuple[int, str], np.ndarray] | None = None,
                  a_means: dict[tuple[int, str], np.ndarray] | None = None,
                  b_orth_ridge: float = 10.0,
@@ -236,13 +419,18 @@ class ProjBuilder:
         self.extra_dirs = extra_dirs or {}
         self.subspace_rank = max(1, int(subspace_rank))
         self.subspace_scale = float(subspace_scale)
+        # True なら同一 (層, 種類) の重なる列に複数方向が当たるとき QR 正規直交化して重複引き算・過反転を防ぐ
+        self.orthonormalize = bool(orthonormalize)
+        if self.orthonormalize and (self.proj_mode != 'plain' or self.subspace_rank > 1):
+            raise GneError("BAD_ARGS", "QR は plain の単一方向ごとに指定してください。b_orth・副方向とは併用できません")
         self._rw: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
         self._w: dict[tuple[int, str], np.ndarray] = {}
         self._b_orth_cache: dict[tuple, np.ndarray] = {}
         self.keep_w = keep_w
 
     def W(self, L: int, kind: str = "head") -> np.ndarray:
-        """層 L の、残差に書き込む重み行列 (n_embd, n_in)。head は attn_output / ssm_out、neuron は ffn_down。"""
+        """層 L の、残差に書き込む重み行列 (n_embd, n_in)。head は attn_output / ssm_out、neuron は ffn_down、
+        shexp は ffn_down_shexp、latent は ffn_latent_up。"""
         kind = TENSOR_KIND.get(kind, kind)
         key = (L, kind)
         if key not in self._w:
@@ -251,12 +439,16 @@ class ProjBuilder:
             if kind == "neuron":
                 neuron_layer_ok(self.weights, L, allow_post_norm=self.correction)
                 self._w[key] = self.weights.down_matrix(L)
+            elif kind == "shexp":
+                self._w[key] = self.weights.shexp_down(L)
+            elif kind == "latent":
+                self._w[key] = self.weights.latent_up(L)
             else:
                 self._w[key] = self.weights.head_writer_matrix(L)
         return self._w[key]
 
     def block(self, L: int, p_or_index, kind: str = "head") -> tuple[str, int, int]:
-        """(書き込む行列の名前, 列の範囲 [lo, hi))。ニューロンは ffn_down の 1 列、層全体(attn・ffn)は行列の全部の列。"""
+        """(書き込む行列の名前, 列の範囲 [lo, hi))。ニューロンは ffn_down の 1 列、層全体(attn・ffn・shexp・latent)は全列。"""
         idx = p_or_index.head if isinstance(p_or_index, ProjHead) else int(p_or_index)
         if kind == "attn":
             name, _, _ = self.weights.head_block(L, 0)
@@ -265,6 +457,14 @@ class ProjBuilder:
         if kind == "ffn":
             neuron_layer_ok(self.weights, L, allow_post_norm=self.correction)
             return f"blk.{L}.ffn_down.weight", 0, self.weights.meta.n_ff_at(self.weights.stored(L))
+        if kind == "shexp":
+            name = f"blk.{self.weights.stored(L)}.ffn_down_shexp.weight"
+            return name, 0, int(self.weights.tensor(name).shape[0])
+        if kind == "latent":
+            name = self.weights.latent_up_name(L)
+            if name is None:
+                raise GneError("BAD_RECIPE", f"層 {L} に ffn_latent_up / ffn_routed_up はありません")
+            return name, 0, int(self.weights.tensor(name).shape[0])
         if kind == "neuron":
             n_ff = self.weights.meta.n_ff_at(self.weights.stored(L))
             if not 0 <= idx < n_ff:
@@ -340,9 +540,70 @@ class ProjBuilder:
             by_layer[(plan.stored(p.layer) if shared else p.layer, TENSOR_KIND.get(p.kind, p.kind))].append(p)
         out = {}
         for (L, kind), ps in sorted(by_layer.items()):
+            ordered_ps = sorted(ps, key=lambda q: q.layer)
+            if self.orthonormalize:
+                # 複数方向が同一列で重なるとき QR 正規直交化 (I - Q diag(s) Q^T) W で過反転を防ぐ。
+                # 重ならない列は元の個別方向 -s r r^T W を厳密に維持し、全列を単一の rank <= m LoRA に収める。
+                g_order: list[tuple[str, int]] = []
+                g_idx_map: dict[tuple[str, int], int] = {}
+                g_vecs: list[np.ndarray] = []
+                g_rws: list[np.ndarray] = []
+                col_scales: list[np.ndarray] = []
+                n_in: int | None = None
+                for p in ordered_ps:
+                    r, rw, src = self.r_rw(p.layer, p.direction, kind)
+                    gk = (p.direction, src)
+                    if gk not in g_idx_map:
+                        g_idx_map[gk] = len(g_order)
+                        g_order.append(gk)
+                        g_vecs.append(r.astype(np.float64))
+                        g_rws.append(rw.astype(np.float64))
+                        n_in = int(rw.shape[0])
+                        col_scales.append(np.zeros(n_in, dtype=np.float64))
+                    gi = g_idx_map[gk]
+                    _, lo, hi = self.block(L, p.head, p.kind if p.kind in WHOLE else kind)
+                    col_scales[gi][lo:hi] += float(p.s)
+                if len(g_order) == 1:
+                    A = (col_scales[0] * g_rws[0]).astype(np.float32)[None, :]
+                    B = (-g_vecs[0]).astype(np.float32)[:, None]
+                else:
+                    Q, _ = qr_orthonormalize(g_vecs)
+                    r_eff = Q.shape[1]
+                    A = np.zeros((r_eff, int(n_in)), dtype=np.float32)
+                    B = (-Q).astype(np.float32)
+                    if r_eff > 0:
+                        S_mat = np.stack(col_scales, axis=0)            # (m, n_in)
+                        active_cols = np.flatnonzero(np.any(S_mat != 0.0, axis=0))
+                        # 同じ (活性グループ, 倍率) 署名を持つ列をまとめて処理
+                        sig_cols: dict[tuple, list[int]] = defaultdict(list)
+                        for j in active_cols.tolist():
+                            sig = tuple((gi, float(S_mat[gi, j])) for gi in range(len(g_order)) if S_mat[gi, j] != 0.0)
+                            sig_cols[sig].append(j)
+                        W_mat: np.ndarray | None = None
+                        for sig, cols in sig_cols.items():
+                            c_arr = np.asarray(cols, dtype=np.int64)
+                            if len(sig) == 1:
+                                gi, sv = sig[0]
+                                coords = Q.T @ g_vecs[gi]               # (r_eff,)
+                                A[:, c_arr] = (coords[:, None] * (sv * g_rws[gi][c_arr])[None, :]).astype(np.float32)
+                            else:
+                                if W_mat is None:
+                                    W_mat = self.W(L, kind).astype(np.float64)
+                                sub_vecs = [g_vecs[gi] for gi, _ in sig]
+                                sub_s = [sv for _, sv in sig]
+                                Q_sub, kept = qr_orthonormalize(sub_vecs)
+                                if Q_sub.shape[1] > 0:
+                                    s_eff = np.array([sub_s[i] for i in kept], dtype=np.float64)
+                                    C = Q.T @ Q_sub                     # (r_eff, k_sub)
+                                    A[:, c_arr] = (C @ (s_eff[:, None] * (Q_sub.T @ W_mat[:, c_arr]))).astype(np.float32)
+                    if len(g_order) > 1 and warn is not None:
+                        warn(f"L{L}{'(ニューロン)' if kind == 'neuron' else ''}: 方向が {len(g_order)} 種類混ざっているので、"
+                             f"QR 正規直交化した階数 {r_eff} の LoRA になります")
+                out[(L, kind)] = (A, B)
+                continue
             groups: dict[tuple, list] = {}
             done: list[tuple[int, tuple, int, int]] = []    # 先に掛けた (層, 群, 列の範囲)
-            for p in sorted(ps, key=lambda q: q.layer):
+            for p in ordered_ps:
                 r, rw, src = self.r_rw(p.layer, p.direction, kind)
                 gk = (p.direction, src)
                 g = groups.setdefault(gk, [r, np.zeros_like(rw)])
@@ -403,10 +664,10 @@ class ProjBuilder:
 
 
 def unit_matrices(weights, directions: DirSource | dict, units, *, direction_layer: str = "own",
-                  warn: Callable[[str], None] | None = None) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+                  warn: Callable[[str], None] | None = None, orthonormalize: bool = False) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """CHANGE-06 A.3: ユニット(ProjHead か proj の Unit。Unit は direction が要る)→ 層ごとの (A, B)。"""
     heads = [u if isinstance(u, ProjHead) else ProjHead(u.layer, u.head, float(u.k), u.direction) for u in units]
-    return ProjBuilder(weights, directions, direction_layer=direction_layer).matrices(heads, warn)
+    return ProjBuilder(weights, directions, direction_layer=direction_layer, orthonormalize=orthonormalize).matrices(heads, warn)
 
 
 # --- LoRA の書き出し(E.1)------------------------------------------------------------------------------
@@ -438,7 +699,7 @@ def proj_cache_key(heads: list[ProjHead], builder: ProjBuilder) -> str:
 
 def export_proj_lora(weights, recipe: Recipe, path: str | Path, directions: DirSource, *,
                      warn: Callable[[str], None] | None = None, correction: bool = True,
-                     builder: ProjBuilder | None = None) -> dict:
+                     orthonormalize: bool = False, builder: ProjBuilder | None = None) -> dict:
     """レシピの proj のユニットだけを LoRA アダプタ GGUF に書く(実行時に当てる LoRA と headproj export)。
     correction: 出力のあとに正規化がある層を補正するか(v0.9.0。GGUF の gne.proj_correction に記録する)。
     builder を渡したときは、その ProjBuilder(b_orth や subspace_rank を含む)をそのまま使う。"""
@@ -446,7 +707,7 @@ def export_proj_lora(weights, recipe: Recipe, path: str | Path, directions: DirS
     heads = proj_heads(recipe)
     if not heads:
         raise GneError("BAD_RECIPE", "proj のユニットがありません(例 --unit 33:H16:s6@NAME)")
-    b = builder if builder is not None else ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction)
+    b = builder if builder is not None else ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction, orthonormalize=orthonormalize)
     tens = b.tensors(heads, warn)
     m = weights.meta
     rep = write_lora_tensors(weights, tens, path, name=f"{m.name} headproj" + (f" {recipe.name}" if recipe.name else ""),
@@ -457,12 +718,19 @@ def export_proj_lora(weights, recipe: Recipe, path: str | Path, directions: DirS
 
 
 def layer_summary(weights, heads: list[ProjHead], tens: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict:
-    """層ごとのヘッドと階数(1 に畳めたか)。ニューロンのユニットは proj_neuron_layers に分けて出す(ヘッドだけなら今までと同じ)。"""
+    """層ごとのヘッドと階数(1 に畳めたか)。ニューロンは proj_neuron_layers、MoE 出口(shexp/latent)は proj_moe_layers に分けて出す。"""
     by: dict[int, list[ProjHead]] = defaultdict(list)
     byn: dict[int, list[ProjHead]] = defaultdict(list)
+    bym: dict[int, list[ProjHead]] = defaultdict(list)
     for p in heads:
-        (byn if TENSOR_KIND.get(p.kind) == "neuron" else by)[p.layer].append(p)
-    out, outn = {}, {}
+        tk = TENSOR_KIND.get(p.kind)
+        if tk == "neuron":
+            byn[p.layer].append(p)
+        elif tk in ("shexp", "latent"):
+            bym[p.layer].append(p)
+        else:
+            by[p.layer].append(p)
+    out, outn, outm = {}, {}, {}
     from .loop import stored_tensor_name
     for L, ps in sorted(by.items()):
         name = stored_tensor_name(weights, weights.head_block(L, 0)[0])
@@ -476,11 +744,23 @@ def layer_summary(weights, heads: list[ProjHead], tens: dict[str, tuple[np.ndarr
         outn[str(L)] = {"neurons": [[p.head, p.s, p.direction] for p in ps if p.kind == "neuron"], "rank": rank,
                         "directions": sorted({p.direction for p in ps}), "folded": rank == 1,
                         **({"whole": [[p.s, p.direction] for p in ps if p.kind == "ffn"]} if any(p.kind == "ffn" for p in ps) else {})}
-    return {"proj_layers": out, **({"proj_neuron_layers": outn} if outn else {})}
+    for L, ps in sorted(bym.items()):
+        recs = {}
+        lat_name = weights.latent_up_name(L) or f"blk.{L}.ffn_latent_up.weight"
+        for wk, tname in (("shexp", f"blk.{L}.ffn_down_shexp.weight"), ("latent", lat_name)):
+            sub = [p for p in ps if p.kind == wk]
+            if sub:
+                sn = stored_tensor_name(weights, tname)
+                rk = int(tens[sn][1].shape[1]) if sn in tens else 0
+                recs[wk] = {"whole": [[p.s, p.direction] for p in sub], "rank": rk,
+                            "directions": sorted({p.direction for p in sub}), "folded": rk == 1}
+        outm[str(L)] = recs
+    return {"proj_layers": out, **({"proj_neuron_layers": outn} if outn else {}),
+            **({"proj_moe_layers": outm} if outm else {})}
 
 
 def load_lora_tensors(path: str | Path, scale: float = 1.0) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """既存の LoRA GGUF (.lora.gguf) から {テンソル名: (A, scale * B)} を読み込む(CHiPS v2 の焼き込み・書き出し用)。"""
+    """既存の LoRA GGUF (.lora.gguf) から {テンソル名: (A, scale * B)} を読み込む(CHiPS v2 の統合・焼き込み用)。"""
     from gguf import GGUFReader
     r = GGUFReader(str(path))
     raw_a: dict[str, np.ndarray] = {}
@@ -492,6 +772,28 @@ def load_lora_tensors(path: str | Path, scale: float = 1.0) -> dict[str, tuple[n
             raw_b[t.name[:-7]] = np.array(t.data, dtype=np.float32, copy=True)
     sc = np.float32(scale)
     return {k: (raw_a[k], raw_b[k] * sc) for k in sorted(raw_a) if k in raw_b}
+
+
+def merge_lora_files(weights, entries: list[tuple[str | Path, float]], dst: str | Path, *, name: str = "chips-v2-merged") -> dict:
+    """複数ステージの LoRA GGUF [(path, scale), ...] を 1 本の LoRA GGUF に統合して書き出す。
+    重なるテンソルだけ自然にランクが増える(例: Stage 1 + Stage 2 で重なった層のみ rank-2、他は rank-1)。"""
+    from .ablate import write_lora_tensors
+    if not entries:
+        raise GneError("BAD_ARGS", "統合する LoRA が 1 つもありません")
+    parts = [load_lora_tensors(p, float(sc)) for p, sc in entries]
+    merged = merge_tensors(*parts)
+    if not merged:
+        raise GneError("BAD_ARGS", "統合する LoRA にテンソルがありません")
+    out_path = Path(dst)
+    write_lora_tensors(weights, merged, out_path, name=name)
+    ranks = {k: int(A.shape[-2]) for k, (A, _) in sorted(merged.items())}
+    return {
+        "path": str(out_path),
+        "n_tensors": len(merged),
+        "ranks": ranks,
+        "max_rank": max(ranks.values()),
+        "sources": [{"path": str(Path(p)), "scale": float(sc)} for p, sc in entries],
+    }
 
 
 def merge_tensors(*parts: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
@@ -514,14 +816,109 @@ def merge_tensors(*parts: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict[str,
 
 # --- 焼き込み(E.2)---------------------------------------------------------------------------------
 
+def export_surgical_ffn_lora(
+    weights,
+    writes_npz: str | Path | dict,
+    direction: str,
+    out: str | Path,
+    directions: DirSource | dict,
+    *,
+    layers: list[int] | None = None,
+    score_key: str = "sel",
+    s: float = 1.0,
+    top_k: int | None = None,
+    top_frac: float = 0.02,
+    b_cap_pct: float = 97.0,
+    min_diff: float = 0.0,
+    extra_heads: list[ProjHead] | None = None,
+    direction_layer: str = "own",
+    correction: bool = True,
+    orthonormalize: bool = True,
+    name: str | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> dict:
+    """measure_writes の .writes.npz から B 保護付きトップ k% FFN ニューロンを一括選出し、LoRA GGUF に書き出す。
+    同一層・同一方向のニューロン群は単一 rank-1 LoRA に畳まれ、extra_heads で低ドリフト mixer 層なども同時同梱できる。"""
+    import re
+    from .ablate import write_lora_tensors
+    from .unitwrites import select_surgical_ffn_from_writes
+
+    if isinstance(writes_npz, (str, Path)):
+        p_npz = Path(writes_npz)
+        if not p_npz.is_file():
+            raise GneError("FILE_NOT_FOUND", f"writes.npz がありません: {p_npz}")
+        with np.load(p_npz, allow_pickle=False) as z:
+            arrays = {k: z[k] for k in z.files}
+    else:
+        arrays = dict(writes_npz)
+
+    if layers is None:
+        pat = re.compile(rf"^neuron_a_{re.escape(score_key)}_(\d+)$")
+        layer_list = sorted(int(m.group(1)) for k in arrays if (m := pat.match(k)))
+        if not layer_list:
+            raise GneError("BAD_ARGS", f"writes 配列に neuron_a_{score_key}_<L> が見つかりません (--unit-kinds neurons/all で計測してください)")
+    else:
+        layer_list = sorted({int(L) for L in layers})
+        if not layer_list:
+            raise GneError("BAD_ARGS", "対象層が空です")
+
+    ffn_units, layer_stats = select_surgical_ffn_from_writes(
+        arrays, layer_list, direction,
+        score_key=score_key, s=s, top_k=top_k, top_frac=top_frac, b_cap_pct=b_cap_pct, min_diff=min_diff,
+    )
+    all_units: list[ProjHead] = list(ffn_units) + list(extra_heads or [])
+    if not all_units:
+        raise GneError("BAD_ARGS", "選出されたニューロン・ユニットが 0 件でした (top_frac / b_cap_pct / min_diff を見直してください)")
+
+    b = ProjBuilder(weights, directions, direction_layer=direction_layer, correction=correction,
+                    orthonormalize=orthonormalize)
+    tens = b.tensors(all_units, warn)
+    meta_summary = {
+        "direction": str(direction),
+        "score_key": str(score_key),
+        "s": float(s),
+        "top_k": int(top_k) if top_k is not None else None,
+        "top_frac": float(top_frac),
+        "b_cap_pct": float(b_cap_pct),
+        "orthonormalize": bool(orthonormalize),
+        "n_extra_heads": len(extra_heads or []),
+        "layers": [{k: v for k, v in st.items() if k != "indices"} for st in layer_stats],
+    }
+    m = weights.meta
+    lora_name = name or f"{m.name} surgical-ffn {direction}"
+    rep = write_lora_tensors(
+        weights, tens, out, name=lora_name,
+        kv={
+            "gne.surgical_ffn": json.dumps(meta_summary, ensure_ascii=False),
+            "gne.proj_correction": "postnorm" if correction else "none",
+        },
+    )
+    ranks = {k: int(A.shape[-2]) for k, (A, _) in sorted(tens.items())}
+    return {
+        **rep,
+        "direction": str(direction),
+        "orthonormalize": bool(orthonormalize),
+        "n_tensors": len(tens),
+        "ranks": ranks,
+        "max_rank": max(ranks.values()) if ranks else 0,
+        "total_neurons": int(sum(st["n_selected"] for st in layer_stats)),
+        "total_blocked_by_b_cap": int(sum(st["n_blocked_by_b_cap"] for st in layer_stats)),
+        "n_extra_heads": len(extra_heads or []),
+        "layers": layer_stats,
+        "units": [u.spec() for u in all_units],
+    }
+
+
 def bake_proj_gguf(weights, recipe: Recipe, dst: str | Path, directions: DirSource, *, requant: str = "q8_0",
-                   warn: Callable[[str], None] | None = None, correction: bool = True) -> dict:
+                   warn: Callable[[str], None] | None = None, correction: bool = True,
+                   orthonormalize: bool = False) -> dict:
     """残差に書き込む重み行列のうち proj(と、あればヘッド・ニューロンの gain)で書き換えるテンソルだけを Q8_0 か F16 にし、
     他は元のバイトのまま写した GGUF を書く。変化量は LoRA と同じ B @ A を元の重みに足したもの(LoRA 版と一致させるため)。
     書き換えたテンソル名と元の型は GGUF の gne.patches と、<dst>.headproj.json に残す。"""
     from .gain import bake_gain_gguf
     heads = proj_heads(recipe)
-    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction)
+    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction,
+                    orthonormalize=orthonormalize)
     extra = b.tensors(heads, warn) if heads else {}
     meta = {**proj_meta(heads, b), "proj_correction": "postnorm" if correction else "none"} if heads else None
     rep = bake_gain_gguf(weights, recipe, dst, requant=requant, extra=extra, extra_meta=meta)
@@ -534,7 +931,8 @@ def bake_proj_gguf(weights, recipe: Recipe, dst: str | Path, directions: DirSour
 def bake_proj_split(weights, recipe: Recipe, dst: str | Path, directions: DirSource, *, requant: str = "keep",
                     warn: Callable[[str], None] | None = None,
                     extra: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
-                    extra_meta: dict[str, object] | None = None, correction: bool = True) -> dict:
+                    extra_meta: dict[str, object] | None = None, correction: bool = True,
+                    orthonormalize: bool = False) -> dict:
     """分割 GGUF への焼き込み。書き換える重み行列は元と同じ型で量子化し直して同じ場所に書き戻すので、
     ファイルの大きさもヘッダーも変わらない(gne.* のメタデータは入れられないので、記録は <1 番目>.headproj.json に残す)。
     書き換えのない分割ファイルはそのまま写す。dst は出力の 1 番目のファイル(-00001-of-0000N.gguf で終わらなければ付ける)。
@@ -560,7 +958,8 @@ def bake_proj_split(weights, recipe: Recipe, dst: str | Path, directions: DirSou
     outs = [dst.parent / f"{stem}-{k + 1:05d}-of-{len(parts):05d}.gguf" for k in range(len(parts))]
     if any(o.resolve() == p.resolve() for o, p in zip(outs, parts)):
         raise GneError("BAD_ARGS", "出力が元のファイルと同じです")
-    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction)
+    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction,
+                    orthonormalize=orthonormalize)
     ptens = b.tensors(heads, warn) if heads else {}
     tens = merge_tensors(ptens, extra or {})
     if requant not in ("keep", "f16", "q8_0", "auto"):

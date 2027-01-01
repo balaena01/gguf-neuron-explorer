@@ -45,7 +45,7 @@ def log_softmax(logits: np.ndarray) -> np.ndarray:
     return (x - np.log(np.exp(x).sum(axis=-1, keepdims=True))).astype(np.float32, copy=False)
 
 
-NO_CVEC = {"qwen4exp"}   # グラフが build_cvec を呼ばない arch(llama.cpp src/models/qwen4exp.cpp)。set_cvec しても何も起きない
+NO_CVEC = {"qwen4exp", "nemochonk"}   # グラフが build_cvec を呼ばない arch(qwen4exp.cpp / nemochonk.cpp)。set_cvec しても何も起きない
 KEEP = object()          # generate_greedy の schedule が「control vector はそのまま」を表す
 
 
@@ -188,17 +188,41 @@ class Engine:
     def __init__(self, path: str | Path, *, n_gpu_layers: int = -1, n_ctx: int = 4096,
                  n_seq_max: int = 8, n_threads: int | None = None, n_batch: int = 2048,
                  probe_ubatch: int = 512, kv_unified: bool = True, verbose: bool = False,
-                 mmproj: str | Path | None = None):
+                 mmproj: str | Path | None = None, vocab_only: bool = False):
         _llama_logger.set_verbose(verbose)
         _backend_init()
         self.path = first_shard(path)             # 分割 GGUF は 1 番目のファイルから読む
         mp = C.llama_model_default_params()
         mp.n_gpu_layers = n_gpu_layers
+        mp.vocab_only = bool(vocab_only)
+        self.vocab_only = bool(vocab_only)
+        self._buft_ov = None
+        cpu_pat = os.environ.get("GNE_CPU_TENSOR_REGEX", "").strip()
+        if cpu_pat and not vocab_only and hasattr(mp, "tensor_buft_overrides"):
+            from llama_cpp._ggml import libggml
+            libggml.ggml_backend_cpu_buffer_type.restype = ctypes.c_void_p
+            libggml.ggml_backend_cpu_buffer_type.argtypes = []
+            cpu_buft = libggml.ggml_backend_cpu_buffer_type()
+            class _BuftOv(ctypes.Structure):
+                _fields_ = [("pattern", ctypes.c_char_p), ("buft", ctypes.c_void_p)]
+            pats = [p.strip().encode("utf-8") for p in cpu_pat.split(";") if p.strip()]
+            arr = (_BuftOv * (len(pats) + 1))()
+            for i, pb in enumerate(pats):
+                arr[i].pattern = pb
+                arr[i].buft = cpu_buft
+            arr[len(pats)].pattern = None
+            arr[len(pats)].buft = None
+            self._buft_ov = arr
+            mp.tensor_buft_overrides = ctypes.cast(arr, ctypes.c_void_p)
+            if hasattr(mp, "load_mode"):
+                mp.load_mode = 0  # LLAMA_LOAD_MODE_NONE: disable mmap so CPU MoE repacks for SIMD
         self.model = C.llama_model_load_from_file(str(self.path).encode(), mp)
         if not self.model:
             raise RuntimeError(f"モデルを読み込めません: {self.path}")
         self.vocab = C.llama_model_get_vocab(self.model)
         self._loras: dict[str, object] = {}       # LoRA アダプタ(§6.16 gain)。モデルと一緒に解放される
+        self.base_loras: list[tuple[str, float]] = []
+        self.base_info: list[dict] = []
         self.n_layer = C.llama_model_n_layer(self.model)
         self.n_embd = C.llama_model_n_embd(self.model)
         self.n_vocab = C.llama_vocab_n_tokens(self.vocab)
@@ -302,6 +326,7 @@ class Engine:
                     raise refuse(self.inkling, "中間のテンソルを読む処理(残差・ヘッド・ニューロン・専門家の値の捕捉)")
                 capture.inkling = self.inkling
             capture.hc_streams = self.hc_streams
+            capture.hc_embd = self.n_embd
             if self.loop is not None and capture.loop is None and not getattr(capture, "raw_names", False):
                 capture.loop, capture.loop_d, capture.loop_full = self.loop, self.n_embd, self.loop_full
                 if not self.loop_inner_resid():
@@ -311,7 +336,10 @@ class Engine:
         ptr = C.llama_init_from_model(self.model, p)
         if not ptr:
             raise RuntimeError("llama_context を作れません(VRAM 不足の可能性)")
-        return _Ctx(ptr, n_batch=n_batch, n_ubatch=n_ubatch, n_seq_max=n_seq_max, capture=capture, n_ctx=n_ctx)
+        ctx = _Ctx(ptr, n_batch=n_batch, n_ubatch=n_ubatch, n_seq_max=n_seq_max, capture=capture, n_ctx=n_ctx)
+        if self.base_loras:
+            self.set_lora(ctx, None)
+        return ctx
 
     def steer_ctx(self) -> _Ctx:
         if self._steer is None:
@@ -671,6 +699,52 @@ class Engine:
             self._loras[key] = a
         return a
 
+    def _kept_ctxs(self) -> list[_Ctx]:
+        return [c for c in (self._steer, self._probe, self._attn_probe) if c is not None]
+
+    def set_base_lora(self, entries) -> None:
+        """土台の LoRA を決める(entries: [{"path", "scale", "sha256"}] か [(パス, 倍率)]。空で外す)。
+        どのコンテキストにも常時適用し、set_lora はその上に重ねる。"""
+        new, info = [], []
+        for x in entries or []:
+            pth, sc, sha = (x["path"], x["scale"], x.get("sha256")) if isinstance(x, dict) else (x[0], x[1], None)
+            key = str(Path(pth).resolve())
+            self.lora(key)
+            new.append((key, float(sc)))
+            info.append({"path": key, "scale": float(sc), "sha256": sha})
+        old = [p_ for p_, _ in self.base_loras]
+        self.base_loras, self.base_info = new, info
+        for c in self._kept_ctxs():
+            self.set_lora(c, None)
+        for p_ in old:
+            if p_ not in {k for k, _ in new}:
+                self.drop_lora(p_)
+
+    @contextlib.contextmanager
+    def without_base_lora(self):
+        """土台の LoRA を一時的に外す。"""
+        saved, info = self.base_loras, self.base_info
+        if not saved:
+            yield
+            return
+        self.base_loras, self.base_info = [], []
+        for c in self._kept_ctxs():
+            self.set_lora(c, None)
+        try:
+            yield
+        finally:
+            self.base_loras, self.base_info = saved, info
+            for c in self._kept_ctxs():
+                self.set_lora(c, None)
+
+    def base_lora_tag(self) -> str:
+        """土台の LoRA があるときの識別子(ファイルの sha256 と倍率から。無ければ "")。"""
+        if not self.base_info:
+            return ""
+        import hashlib
+        key = json.dumps([[x.get("sha256") or x["path"], x["scale"]] for x in self.base_info])
+        return "-base" + hashlib.sha256(key.encode()).hexdigest()[:12]
+
     def drop_lora(self, path: str | Path) -> bool:
         """読み込んだ LoRA を解放する(因果スクリーニングのように一時的な LoRA を何百個も当てるとき、CHANGE-06)。
         先に全コンテキストからアダプタを外す。読み込んでいなければ False。"""
@@ -678,8 +752,10 @@ class Engine:
         a = self._loras.pop(key, None)
         if a is None:
             return False
-        for c in (self._steer, self._probe, self._attn_probe):
-            if c is not None:
+        for c in self._kept_ctxs():
+            if self.base_loras:
+                self.set_lora(c, None)
+            else:
                 C.llama_set_adapters_lora(c.ptr, None, 0, None)
         C.llama_adapter_lora_free(a)
         alias = self._lora_alias.pop(key, None)
@@ -688,7 +764,8 @@ class Engine:
         return True
 
     def set_lora(self, ctx: _Ctx, loras: list[tuple[str | Path, float]] | None) -> None:
-        """コンテキストに LoRA アダプタを当てる([(パス, 倍率)])。None / 空で外す。"""
+        """コンテキストに LoRA アダプタを当てる([(パス, 倍率)])。None / 空で外す。土台の LoRA(base_loras)があれば、いつもその上に重ねる。"""
+        loras = list(self.base_loras) + list(loras or [])
         if not loras:
             rc = C.llama_set_adapters_lora(ctx.ptr, None, 0, None)
         else:
@@ -976,16 +1053,21 @@ def render_template(template: str, messages: list[dict], *, enable_thinking: boo
     閉じずにそのまま置く。<think> で始まる文は thinking の途中として読む(テンプレートが開いた <think> と
     重ねない)。それ以外は返事の本文の途中(thinking なしなら空の think 欄の後ろ)。
     生成プロンプトなしの描画は、書きかけより前の会話だけを返す(書きかけは返事の区間に入る)。"""
+    from .think import _hy_think_tokens
+    hy_toks = _hy_think_tokens(template)
+    think_open = hy_toks[0] if hy_toks is not None else THINK_OPEN
+    if not enable_thinking and "reasoning_effort" not in extra and ("'no_think'" in template or '"no_think"' in template):
+        extra = {**extra, "reasoning_effort": "no_think"}
     if messages and messages[-1].get(IN_PROGRESS):
         text = messages[-1]["content"]
-        thinking = text.startswith(THINK_OPEN)
+        thinking = text.startswith(think_open)
         head = render_template(template, messages[:-1], enable_thinking=enable_thinking or thinking,
                                add_generation_prompt=add_generation_prompt, bos_token=bos_token,
                                eos_token=eos_token, **extra)
         if not add_generation_prompt:
             return head
-        if thinking and head.rstrip().endswith(THINK_OPEN):
-            head = head.rstrip()[:-len(THINK_OPEN)]
+        if thinking and head.rstrip().endswith(think_open):
+            head = head.rstrip()[:-len(think_open)]
         return head + text
     return template_env().from_string(template).render(
         messages=messages, add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking,

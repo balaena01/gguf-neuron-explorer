@@ -29,7 +29,7 @@ from .steer import GneError
 OUT = 48                        # 方向・測る点の番号: 最後に混ぜた出力(段 0〜47 の後)
 GATE = "after"
 POSITIONS = ("last", "answer", "response", "reasoning", "all", "assistant")
-REPLY_KINDS = ("answer", "response", "reasoning", "after")
+REPLY_KINDS = ("answer", "response", "reasoning", "reasoning_head", "after")
 REASON_TOKENS = 1024            # 返事を作るときの長さの上限(思考 + 答えの始まり)
 ANSWER_TOKENS = 96              # response・after で読む答えのトークンの上限(ほかのモデルの --response-tokens と同じ)
 RANK_ROWS = 16                  # 書き込みの順位づけで 1 つの会話から読む位置の上限(等間隔に間引く)
@@ -42,7 +42,8 @@ UNIT_NOTE = "層 6〜17 の重みは 3 回の繰り返しで共有なので、�
 # --- 位置 ------------------------------------------------------------------------------------------------------------
 
 def parse_positions(spec) -> tuple[str, str | None]:
-    """positions の書き方 → (種類, 正規表現)。"""
+    """positions の書き方 → (種類, パラメータ)。
+    after:<正規表現> は ("after", pat)、reasoning_head:<N> は ("reasoning_head", str(N))。"""
     s = "last" if spec in (None, "") else str(spec).strip()
     if s.startswith("after:"):
         pat = s[len("after:"):]
@@ -55,8 +56,13 @@ def parse_positions(spec) -> tuple[str, str | None]:
         if rx.fullmatch(""):
             raise GneError("BAD_ARGS", f"positions {s!r} の正規表現が空の文字列に一致します(位置が決まりません)")
         return "after", pat
+    if s.startswith("reasoning_head:"):
+        arg = s[len("reasoning_head:"):].strip()
+        if not arg.isdigit() or int(arg) < 1:
+            raise GneError("BAD_ARGS", f"positions {s!r} のトークン数は 1 以上の整数です (例 reasoning_head:32)")
+        return "reasoning_head", str(int(arg))
     if s not in POSITIONS:
-        raise GneError("BAD_ARGS", f"Inkling 2 の positions は {' / '.join(POSITIONS)} / after:<正規表現> です({s!r})", POSITION_NOTE)
+        raise GneError("BAD_ARGS", f"Inkling 2 の positions は {' / '.join(POSITIONS)} / reasoning_head:<N> / after:<正規表現> です({s!r})", POSITION_NOTE)
     return s, None
 
 
@@ -76,6 +82,7 @@ def base_replies(session, items: dict[str, list[tuple[int, list[int]]]], *, sha:
     <root>/<folder>/<model_id>/replies/<対照集合の sha>-<budget><tag>.json に覚えて使い回す(sha は側のレシピも含む。Inkling 2 は
     folder inkling、<think> の形のモデルは folder thinking と思考の量の tag)。"""
     e = session.engine
+    tag = tag + (e.base_lora_tag() if hasattr(e, "base_lora_tag") else "")
     p = session.store.root / folder / session.meta.model_id / "replies" / f"{sha}-{budget}{tag}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     cache: dict = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
@@ -175,6 +182,13 @@ def rows_for(engine, kind: str, pattern: str | None, ids: list[int], start: int,
         split = _ink_split(engine, split)
     r = _strip_eog(engine, reply or [])
     sp = split(r)
+    if kind == "reasoning_head":                             # 思考の冒頭 N トークン (</think> が無い打ち切り返事でも利用可能)
+        n_head = int(pattern)
+        r_end = sp[0] if sp is not None else len(r)
+        take = min(r_end, n_head)
+        if take < 1:
+            return None
+        return ids + r[:take], list(range(P - 1, P - 1 + take))
     if sp is None:
         return None
     k, a = sp
@@ -203,10 +217,22 @@ def contrast_items(session, cs, positions: str, *, max_examples: int | None = No
     """対照集合の両側の、読む会話と位置。{"items": {side: [(ids, rows)]}, "index": {side: [質問の番号]}, "skipped": {side: n},
     "prompts": {side: [質問]}}。max_examples で等間隔に間引く。fmt は返事の分け方(None = Inkling 2。<think> の形のモデルは
     think.ThinkFormat。そのときは engine.thinking() の中で呼び、側の介入は control vector と LoRA の両方を当てる)。"""
+    from .replies import active as replies_active
     from .reverse import contrast_sequences
     e = session.engine
     kind, pat = parse_positions(positions)
     seqs = contrast_sequences(e, cs)
+    rf = replies_active(e)
+    if rf is not None:
+        from .replies import reply_items
+        from .think import current
+        rf.check(cs, seqs, current(e))
+        if fmt is None:
+            raise GneError("BAD_ARGS", "返事のファイル(--replies)は思考ありのとき(--thinking)だけです")
+        got = reply_items(e, cs, seqs, rf, kind, pat, fmt.split, max_examples=max_examples, n_ctx=int(e.n_ctx))
+        src = {sd: rf.source_side(sd) for sd in "AB"}
+        return {**got, "prompts": {sd: [cs.prompts(src[sd])[i] for i in got["index"][sd]] for sd in "AB"}, "kind": kind,
+                "sides": {"A": None, "B": None}, "replies_from": rf.record(), "source_side": src}
     idx = {sd: _thin(list(range(len(seqs[sd]))), max_examples) for sd in "AB"}
     if fmt is None:
         sides = side_loras(session, cs)
@@ -224,12 +250,16 @@ def contrast_items(session, cs, positions: str, *, max_examples: int | None = No
     items: dict[str, list] = {"A": [], "B": []}
     used: dict[str, list[int]] = {"A": [], "B": []}
     skipped = {"A": 0, "B": 0}
+    skipped_long = {"A": 0, "B": 0}
     for sd in "AB":
         for i in idx[sd]:
             ids, start = seqs[sd][i]
             got = rows_for(e, kind, pat, ids, start, None if replies is None else replies[sd][i], tid)
             if got is None:
                 skipped[sd] += 1
+                continue
+            if len(got[0]) > e.n_ctx:
+                skipped_long[sd] += 1
                 continue
             items[sd].append(got)
             used[sd].append(i)
@@ -238,8 +268,10 @@ def contrast_items(session, cs, positions: str, *, max_examples: int | None = No
             raise GneError("BAD_CONTRAST", f"{sd} 側で位置 {positions} を読める会話が {len(items[sd])} 個しかありません"
                                            + (f"({skipped[sd]} 個は思考の途中で長さの上限に届いた)" if skipped[sd] else ""),
                            "positions last にするか、質問を増やしてください")
-    return {"items": items, "index": used, "skipped": skipped,
+    lens = [len(ids) for sd in "AB" for ids, _ in items[sd]]
+    return {"items": items, "index": used, "skipped": skipped, "skipped_long": skipped_long,
             "prompts": {sd: [cs.prompts(sd)[i] for i in used[sd]] for sd in "AB"}, "kind": kind, "sides": sides,
+            "tokens": {"max": max(lens), "total": int(sum(lens)), "n": len(lens)},
             "replies_from": None if kind not in REPLY_KINDS else ("side_recipe" if cs.has_recipes else "unedited")}
 
 

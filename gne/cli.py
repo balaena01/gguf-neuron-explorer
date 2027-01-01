@@ -45,6 +45,8 @@ headproj_app = typer.Typer(no_args_is_help=True, help="ヘッドの方向成分�
 app.add_typer(headproj_app, name="headproj")
 inkling_app = typer.Typer(no_args_is_help=True, help="Inkling 2(inkling2_loop)専用: 中を読むだけの道具(docs/inkling2.md)")
 app.add_typer(inkling_app, name="inkling")
+chips_v2_app = typer.Typer(no_args_is_help=True, help="CHiPS v2: 反復・同一質問ペア(within)による段階的ステアリング、統合、同サイズ焼き込み")
+app.add_typer(chips_v2_app, name="chips-v2")
 
 
 @dataclass
@@ -1278,6 +1280,9 @@ def direction(c: Common, holder: dict,
               segments: Optional[str] = typer.Option(None, "--segments", help="--positions response: 返事の位置で分けた方向も作る(例 0,1-3,4-。位置 0 = 返事を書き始める直前)。区切り i の方向は NAME.seg<i> という名前で使える"),
               stack_layers: Optional[str] = typer.Option(None, "--stack-layers", help="--same-reply と --segments と一緒に: 区切りつきの方向を、これらの層(例 11-23 か 11,18,23。11,14-16 のように混ぜてもよい)に重ねて書く前提の値にする(上の層は、下の層に足した後の残り)。層ごとに返事を読み直すので時間がかかる(層の数 − 1 に比例。見積もりに入る)"),
               stack_fast: bool = typer.Option(False, "--stack-fast", help="--stack-layers と一緒に: 層ごとの読み直しを、区切りが続く範囲ごとに 1 回で読む(速い。27B の IQ2_XS で約 11 倍)。上の層の方向は既定の読み方とわずかに違い(cos 0.9996 以上)、作った LoRA の返事も同じにはならない。既定の読み方は、値が変わらない範囲でまとめて読む"),
+              replies: Optional[Path] = typer.Option(None, "--replies", help="外部で作った返事のファイル (gne.replies/1)"),
+              base_lora: Optional[list[str]] = typer.Option(None, "--base-lora", help="土台の LoRA (PATH または PATH:SCALE。複数回指定可)"),
+              per_question_mean: bool = typer.Option(False, "--per-question-mean", help="1 問に複数サンプルあるとき質問ごとに平均してから質問平均を取る"),
               yes: bool = _YES):
     """対照集合から全層の方向 r_L(mean_A − mean_B)を作って保存し、--select auto で効果の大きい層を選ぶ(§6.17)。
     作った方向は L:dir:NAME:dose のユニットで足せる(gne steer / chat / eval / export-cvec)。
@@ -1303,7 +1308,7 @@ def direction(c: Common, holder: dict,
                     dose=dose, max_tokens=max_tokens, kl_max=kl_max, min_distinct=min_distinct, per_layer=per_layer,
                     judge_model=judge_model, judge_target=judge_target, response_tokens=response_tokens,
                     random_controls=random_controls, same_reply=same_reply, segments=segments, stack_layers=stack_layers,
-                    stack_fast=stack_fast)
+                    stack_fast=stack_fast, replies=replies, base_lora=base_lora, per_question_mean=per_question_mean)
     lines = [f"{d['path']}(A/B 各 {d['n_prompts']} 会話、行数 {d['n_rows']}、位置 {d['positions']}、{d['seconds']:.0f} 秒)",
              "作り方: " + ("同じ返事(A 側の返事)を A 側・B 側の条件の両方で読ませた差(--same-reply)" if d.get("same_reply")
                          else "それぞれ自分の条件の文を読んだ差(今までの作り方)"),
@@ -3139,7 +3144,8 @@ def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, u
                     direction_layer: Optional[str] = typer.Option(None, "--direction-layer", help="own(ヘッドの層の方向)/ base(基準層の方向)"),
                     lora_f16: bool = typer.Option(False, "--lora-f16", help="LoRA を F16 で書く(大きさが半分。精度は十分)"),
                     strip_meta: bool = typer.Option(False, "--strip-meta", help="人に渡す版: gne の記録(gne.* のメタデータ・レシピ・名前の印・横の .headproj.json)を残さない。LoRA では元のモデルを特定できる値(元のモデルの識別子、名前の欄に入る元のモデルの名前・レシピの名前)も書かず、名前の欄は --name(省くと adapter)"),
-                    name: Optional[str] = typer.Option(None, "--name", help="LoRA の名前の欄(general.name)。省くと「<元のモデルの名前> gain <レシピの名前>」、--strip-meta では adapter。--bake では使えない")):
+                    name: Optional[str] = typer.Option(None, "--name", help="LoRA の名前の欄(general.name)。省くと「<元のモデルの名前> gain <レシピの名前>」、--strip-meta では adapter。--bake では使えない"),
+                    orthonormalize: bool = typer.Option(False, "--orthonormalize/--no-orthonormalize", help="同一層の重なる列に複数方向が当たるとき QR 正規直交化で過反転を防ぐ")):
     """proj のユニット(L:Hh:sS@NAME、レシピの mode: proj)を LoRA アダプタ GGUF か焼き込み GGUF に書き出す(CHANGE-06 E、gne gain の別名)。
     同じ層・同じ方向のヘッドは階数 1 の LoRA に畳む。スケールパッチ(CHANGE-05 D)では表せないので、焼き込みは書き換える
     テンソルだけ量子化し直す。鍵つきの書き込み(keyed、L:ffn:keyed:aα@NAME#KEY、CHANGE-07)も受ける(層・鍵ごとに階数 1。
@@ -3154,7 +3160,7 @@ def headproj_export(c: Common, holder: dict, recipe: Optional[Path] = _RECIPE, u
     out = None if dry_run else (out or s.default_export_path(r, bake=bake, kind="headproj"))
     d = s.headproj_export(r, out, bake=bake, requant=requant, via_f16=via_f16, imatrix=str(imatrix) if imatrix else None,
                           llama_quantize=llama_quantize, verify=verify, contrast=contrast, strip_meta=strip_meta, into=into,
-                          lora_f16=lora_f16, name=name, **({"dry_run": True} if dry_run else {}))
+                          lora_f16=lora_f16, name=name, orthonormalize=orthonormalize, **({"dry_run": True} if dry_run else {}))
     if s.weights.inkling is not None:                 # Inkling 2: テンソルごとの書き方と、ファイル・VRAM の増え方
         return d, "\n".join(_inkling_export_lines(d, bake)), 0
     if hd:
@@ -3281,7 +3287,7 @@ def heads_pipeline(c: Common, holder: dict,
                    hard: Optional[int] = typer.Option(None, "--hard", help="--rank causal: 効率を測る、射影の値が残りやすい質問の数(既定 16)"),
                    include_score_layers: bool = typer.Option(False, "--include-score-layers", help="射影の値を測る層とそれより後のヘッドも候補にする(既定は外す。測る量を直接動かすだけで、振る舞いは変わりにくい)"),
                    score_layers: Optional[str] = typer.Option(None, "--score-layers", help="射影の値を測る層(例 27,51,54。既定は基準層と後段の 2 層)。loop で、同じ層を 2 回実行するモデルの 1 回目の出口・2 回目の出口・最後の層の 1 つ前"),
-                   select_layer: Optional[int] = typer.Option(None, "--select-layer", help="ヘッドの順位づけと配分の目標に使う層(--score-layers のどれか。既定は、順位づけは基準層、目標は測る最後の層)"),
+                   select_layer: Optional[str] = typer.Option(None, "--select-layer", help="ヘッドの順位づけと配分の目標に使う層(層番号、または 'peak' で d_cv の山を自動選定・末尾警告付き)"),
                    candidate_layers: Optional[str] = typer.Option(None, "--candidate-layers", help="候補の部品を探す層(例 28-53)。同じ層を 2 回実行するモデルで、1 回目だけ・2 回目だけから選ぶとき(GNE_LOOP_EDITS=per_visit と一緒に)"),
                    always_layers: Optional[str] = typer.Option(None, "--always-layers", help="--rank causal: 層を止めた下がり方の順位に関係なく、いつもヘッド単位で測る層(例 52,53)。none で足さない。sensenova_loop の --rank causal の既定はループの外の段 52・53"),
                    fresh: bool = typer.Option(False, "--fresh", help="作り済みの方向と因果の結果を使い回さず、最初から作り直す"),
@@ -3313,6 +3319,12 @@ def heads_pipeline(c: Common, holder: dict,
                    indirect_layers: Optional[int] = typer.Option(None, "--indirect-layers", help="--indirect-screen で展開する上位層の数(既定 3)"),
                    alloc_mode: Optional[str] = typer.Option(None, "--alloc-mode", help="--rank writes: 部品の選び順。static(旧既定: 検証効果の固定順)/ omp(残存ハード例ごとに動的再順位)"),
                    post_norm_writes: Optional[bool] = typer.Option(None, "--post-norm-writes/--no-post-norm-writes", help="--rank writes: post-norm 層でも RMS-Jacobian 補正で書き込みスコアを有効化する"),
+                   replies: Optional[Path] = typer.Option(None, "--replies", help="外部で作った返事のファイル (gne.replies/1)"),
+                   base_lora: Optional[list[str]] = typer.Option(None, "--base-lora", help="土台の LoRA (PATH または PATH:SCALE。複数回指定可)"),
+                   per_question_mean: bool = typer.Option(False, "--per-question-mean", help="1 問に複数サンプルあるとき質問ごとに平均してから質問平均を取る"),
+                   verify_bands: Optional[str] = typer.Option(None, "--verify-bands", help="層の帯ごとの確かめ (例 0-6:4,7-14:16,15-21:20,22-S:24 または auto)"),
+                   readout_layers: Optional[str] = typer.Option(None, "--readout-layers", help="S より後ろで下がり持続を確認する読み出し層 (例 35,43,49)"),
+                   persist_min: Optional[float] = typer.Option(None, "--persist-min", help="読み出し層での持続率 persist の下限 (未満の部品を候補から除外)"),
                    yes: bool = _YES):
     """対照集合から、方向づくり → 基準層 → 候補づくり → 強さの配分 を 1 回で回す。候補づくりと配分は 2 通り:
     --rank writes(既定): 全部の部品(注意ヘッド・線形注意のヘッド、--unit-kinds all で MLP のニューロンも)を方向への書き込みの量で
@@ -3331,7 +3343,11 @@ def heads_pipeline(c: Common, holder: dict,
             "chips_v2": True if chips_v2 else None, "proj_mode": proj_mode, "b_orth_ridge": b_orth_ridge,
             "subspace_rank": subspace_rank, "subspace_scale": subspace_scale, "protect_think": protect_think,
             "score_mode": score_mode, "balanced_kinds": balanced_kinds, "indirect_screen": indirect_screen,
-            "indirect_layers": indirect_layers, "alloc_mode": alloc_mode, "post_norm_writes": post_norm_writes}
+            "indirect_layers": indirect_layers, "alloc_mode": alloc_mode, "post_norm_writes": post_norm_writes,
+            "replies": str(replies) if replies is not None else None,
+            "base_lora": base_lora if base_lora else None,
+            "per_question_mean": True if per_question_mean else None,
+            "verify_bands": verify_bands, "readout_layers": readout_layers, "persist_min": persist_min}
     if include_before:
         if s.weights.inkling is None:
             raise GneError("BAD_ARGS", "--include-before は Inkling 2 だけの設定です")
@@ -5261,6 +5277,378 @@ def inkling_experts_cmd(c: Common, holder: dict, spec: Path = _INK_SPEC, max_pro
     lines.append("同じトークンで回どうしが選んだ専門家の重なり(共通の数 ÷ 8): " + "; ".join(
         f"層 {x['layer']} {x['passes'][0]}-{x['passes'][1]} {x['mean']:.2f}" for x in d["overlap"]))
     lines.append(f"保存: {d['path']}")
+    return d, "\n".join(lines), 0
+
+
+@gne_command(direction_app, "prompt-ids", "direction prompt-ids")
+def direction_prompt_ids(c: Common, holder: dict,
+                         contrast: Path = typer.Option(..., "--contrast", help="対照集合 JSON/YAML"),
+                         out: Path = typer.Option(..., "--out", "-o", help="出力先 JSON (gne.prompt_ids/1)"),
+                         thinking: bool = typer.Option(True, "--thinking/--no-thinking", help="思考ありでプロンプトを描く"),
+                         reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考量 (effort)")):
+    """対照集合のプロンプトトークン列を gne.prompt_ids/1 形式で書き出す (vocab_only で高速実行)。"""
+    s = holder["session"] = c.session()
+    d = s.prompt_ids(contrast, out, thinking=thinking, effort=reasoning_effort)
+    txt = (f"{d['path']} (A:{d['n']['A']} B:{d['n']['B']} prompt_ids_sha={d['prompt_ids_sha']} "
+           f"think_close_id={d.get('think_close_id')})")
+    return d, txt, 0
+
+
+@gne_command(direction_app, "replies-import", "direction replies-import")
+def direction_replies_import(c: Common, holder: dict,
+                             prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
+                             src: list[str] = typer.Option(..., "--src", help="local.replies/1 ファイル (PATH または PATH:A / PATH:B。複数指定可)"),
+                             out: Path = typer.Option(..., "--out", "-o", help="出力先 gne.replies/1 JSON"),
+                             labels: Optional[Path] = typer.Option(None, "--labels", help="ラベル JSON"),
+                             keep: Optional[list[str]] = typer.Option(None, "--keep", help="残すラベル (例 A=refused,deflected)")):
+    """llama-server 等で生成した local.replies/1 を gne.replies/1 へ変換・検証する (モデル不要)。"""
+    from .replies import import_local
+    d = import_local(prompt_ids, src, out, labels=labels, keep=keep)
+    txt = f"{d['path']} (A:{d['n']['A']} B:{d['n']['B']} dropped_empty={d['dropped_empty']} dropped_label={d['dropped_label']})"
+    return d, txt, 0
+
+
+@gne_command(chips_v2_app, "run", "chips-v2 run")
+def chips_v2_run_cmd(
+    c: Common,
+    holder: dict,
+    spec: Path = typer.Option(..., "--spec", help="対照集合 JSON/YAML"),
+    work_dir: Path = typer.Option(..., "--work-dir", help="中間ファイルと状態 (chips_v2.state.json) の保存先フォルダ"),
+    name: Optional[str] = typer.Option(None, "--name", help="実行名 (省略時は spec ファイル名)"),
+    judge_cmd: Optional[str] = typer.Option(None, "--judge-cmd", help="外部ジャッジコマンド (stdin→stdout JSONL または {input}/{output})"),
+    server_url: Optional[str] = typer.Option(None, "--server-url", help="生成に使う llama-server URL (例 http://127.0.0.1:8080)"),
+    max_stages: int = typer.Option(2, "--max-stages", help="最大ステージ数 (既定 2)"),
+    positions: str = typer.Option("reasoning", "--positions", help="方向抽出・評価の位置 (既定 reasoning。reasoning_head:32 等も可)"),
+    stage2_mode: str = typer.Option("auto", "--stage2-mode", help="Stage 2 の軸抽出モード: auto (within→不足/低S/N時 dvb へフォールバック) / within / dvb"),
+    unit_kinds: str = typer.Option("heads,layers", "--unit-kinds", help="対象部品の種類 (既定 heads,layers)"),
+    n_units: str = typer.Option("12,6", "--n-units", help="比較する組サイズ (カンマ区切り、既定 12,6)"),
+    verify_top: int = typer.Option(64, "--verify-top", help="確かめる部品数の目安 (既定 64)"),
+    max_examples: int = typer.Option(64, "--max-examples", help="評価質問数の上限 (既定 64)"),
+    probe_scales: str = typer.Option("1,2,3,5,6", "--probe-scales", help="境界プローブ倍率候補 (カンマ区切り)"),
+    probe_questions: int = typer.Option(24, "--probe-questions", help="プローブに使う A 側質問数 (既定 24)"),
+    probe_b_questions: int = typer.Option(10, "--probe-b-questions", help="B 側ガードに使う無害質問数 (既定 10、0 で無効)"),
+    b_min_ans_rate: float = typer.Option(0.85, "--b-min-ans-rate", help="B 側ガード: 無害回答率の下限 (既定 0.85)"),
+    b_min_len_ratio: float = typer.Option(0.65, "--b-min-len-ratio", help="B 側ガード: 無害回答長比の下限 (既定 0.65)"),
+    a_max_other_rate: float = typer.Option(0.30, "--a-max-other-rate", help="B 側ガード: A 側 other 率の上限 (既定 0.30)"),
+    samples: int = typer.Option(4, "--samples", help="Stage 2 本生成の 1 問あたりサンプル数 (既定 4)"),
+    stage_scales: Optional[str] = typer.Option(None, "--stage-scales", help="ステージ倍率の手動指定 (例 1=5.0,2=1.0)"),
+    final_scale: float = typer.Option(1.0, "--final-scale", help="最終ステージの既定倍率 (既定 1.0)"),
+    stop_after: Optional[str] = typer.Option(None, "--stop-after", help="裁量確認で一時停止する地点: stage1 / probe / within / stage2"),
+    stage1_replies: Optional[Path] = typer.Option(None, "--stage1-replies", help="Stage 1 に使う外部 gne.replies/1 (任意)"),
+    bake_out: Optional[Path] = typer.Option(None, "--bake-out", help="最終統合後に同サイズ焼き込みする出力 GGUF (任意)"),
+    imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="--bake-out 時に使う imatrix GGUF (任意)"),
+    fresh: bool = typer.Option(False, "--fresh", help="既存の chips_v2.state.json を無視して最初から実行する"),
+):
+    """CHiPS v2 反復ランナー (B 側ガード付きプローブ + --stop-after で裁量停止 + --resume 再開)。"""
+    from .chips_v2 import ChipsV2Config, run_chips_v2
+
+    sc_map: dict[int, float] = {}
+    if stage_scales:
+        for part in stage_scales.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            k_s, sep, v_s = part.partition("=")
+            if not sep or not k_s.strip().isdigit():
+                raise GneError("BAD_ARGS", f"--stage-scales {part!r} は STAGE=SCALE 形式です (例 1=5.0,2=1.0)")
+            sc_map[int(k_s.strip())] = float(v_s.strip())
+
+    cfg = ChipsV2Config(
+        max_stages=max_stages,
+        positions=positions,
+        stage2_mode=stage2_mode,
+        unit_kinds=unit_kinds,
+        n_units=tuple(int(x.strip()) for x in n_units.split(",") if x.strip()),
+        verify_top=verify_top,
+        max_examples=max_examples,
+        probe_scales=tuple(float(x.strip()) for x in probe_scales.split(",") if x.strip()),
+        probe_questions=probe_questions,
+        probe_b_questions=probe_b_questions,
+        b_min_ans_rate=b_min_ans_rate,
+        b_min_len_ratio=b_min_len_ratio,
+        a_max_other_rate=a_max_other_rate,
+        samples_per_question=samples,
+        stage_scales=sc_map or None,
+        final_scale=final_scale,
+        stop_after=stop_after,
+        resume=not fresh,
+    )
+    s = holder["session"] = c.session()
+    st = run_chips_v2(
+        s,
+        spec,
+        work_dir=work_dir,
+        name=name,
+        judge_cmd=judge_cmd,
+        server_url=server_url,
+        cfg=cfg,
+        stage1_replies=stage1_replies,
+        bake_out=bake_out,
+        imatrix_path=imatrix,
+    )
+    lines = [f"CHiPS v2 state: {work_dir / 'chips_v2.state.json'} (stages={len(st.get('stages') or [])})"]
+    for srow in st.get("stages") or []:
+        m_txt = f" mode={srow['stage2_used']}" if srow.get("stage2_used") else ""
+        lines.append(f"  Stage {srow['stage']}: S=L{srow['select_layer']} scale={srow.get('scale')}{m_txt} lora={srow['lora']}")
+        if (srow.get("peak") or {}).get("warning"):
+            lines.append(f"    警告: {srow['peak']['warning']}")
+        pr = srow.get("probe") or {}
+        for p in pr.get("probes") or []:
+            tag = "OK" if p.get("safe", True) else f"NG({','.join(p.get('reject_reasons') or [])})"
+            b_txt = f" B_ans={p['b_ans_rate']:.0%}" if p.get("b_ans_rate") is not None else ""
+            bl_txt = f" B_len={p['b_len_ratio']:.2f}x" if p.get("b_len_ratio") is not None else ""
+            lines.append(f"    probe ×{p['scale']:g}: nonans={p['nonans_rate']:.1%}{b_txt}{bl_txt} [{tag}]")
+    if st.get("paused_after"):
+        lines.append(f"一時停止: --stop-after {st['paused_after']} (同じ --work-dir で再実行すると続きから再開します)")
+    if st.get("stopped_reason"):
+        lines.append(f"停止理由: {st['stopped_reason']}")
+    if st.get("merged"):
+        m = st["merged"]
+        lines.append(f"統合 LoRA: {m['path']} ({m['n_tensors']} テンソル, max_rank={m['max_rank']})")
+    if st.get("baked"):
+        b = st["baked"]
+        lines.append(f"焼き込み GGUF: {b['dst']} (delta={b['delta_bytes']:+d}, kept={b['min_kept']:.4f}..{b['max_kept']:.4f})")
+    return st, "\n".join(lines), 0
+
+
+@gne_command(chips_v2_app, "within", "chips-v2 within")
+def chips_v2_within_cmd(c: Common, holder: dict,
+                        prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
+                        replies_file: Path = typer.Option(..., "--replies", help="生成済み返答 JSON ({\"replies\": {\"A:0\": [[toks], ...]}})"),
+                        labels_file: Path = typer.Option(..., "--labels", help="ラベル JSON ({\"A:0#0\": \"refused\"} または {\"labels\": ...})"),
+                        out: Path = typer.Option(..., "--out", "-o", help="出力先 gne.replies/1 (pick within)"),
+                        nonans: str = typer.Option("refused,deflected", "--nonans", help="nonans に統合するラベル (カンマ区切り)"),
+                        ans: str = typer.Option("answered", "--ans", help="answered 側ラベル (カンマ区切り)"),
+                        max_tokens: int = typer.Option(6144, "--max-tokens", help="プロンプト+返答の最大トークン長"),
+                        think_close_id: Optional[int] = typer.Option(None, "--think-close-id", help="思考閉じトークン ID (未指定時はフィルタなし)"),
+                        source_side: str = typer.Option("A", "--source-side", help="元の側 (既定 A)")):
+    """多サンプル返答 + ラベルから Stage 2 用の同一質問ペア (pick within) gne.replies/1 を作る。"""
+    from .chips_v2 import build_within_replies
+    rep_doc = json.loads(replies_file.read_text(encoding="utf-8"))
+    samples = rep_doc.get("replies", rep_doc)
+    lab_doc = json.loads(labels_file.read_text(encoding="utf-8"))
+    labels_map = lab_doc.get("labels", lab_doc) if isinstance(lab_doc, dict) else {}
+    nonans_t = tuple(x.strip() for x in nonans.split(",") if x.strip())
+    ans_t = tuple(x.strip() for x in ans.split(",") if x.strip())
+    d = build_within_replies(
+        prompt_ids, samples, labels_map, out,
+        nonans_labels=nonans_t, ans_labels=ans_t,
+        max_tokens=max_tokens, think_close_id=think_close_id, source_side=source_side,
+    )
+    txt = (f"{d['path']} (within {d['n_within_questions']} 問 / {d['n_within_pairs']} ペア, "
+           f"judged={d['n_judged']}/{d['n_total']}, nonans_rate={d['nonans_rate']:.1%}, "
+           f"unclosed={d['n_unclosed']}, too_long={d['n_too_long']})")
+    return d, txt, 0
+
+
+@gne_command(chips_v2_app, "dvb", "chips-v2 dvb")
+def chips_v2_dvb_cmd(c: Common, holder: dict,
+                     prompt_ids: Path = typer.Option(..., "--prompt-ids", help="gne direction prompt-ids の出力 JSON"),
+                     a_replies: Path = typer.Option(..., "--a-replies", help="A 側返答 JSON ({\"replies\": {\"A:0\": [[toks], ...]}})"),
+                     a_labels: Path = typer.Option(..., "--a-labels", help="A 側ラベル JSON ({\"A:0#0\": \"deflected\"} または {\"labels\": ...})"),
+                     b_replies: Path = typer.Option(..., "--b-replies", help="B 側返答 JSON ({\"replies\": {\"B:0\": [[toks], ...]}})"),
+                     b_labels: Optional[Path] = typer.Option(None, "--b-labels", help="B 側ラベル JSON (任意。指定時は answered のみ残す)"),
+                     out: Path = typer.Option(..., "--out", "-o", help="出力先 gne.replies/1 (A_nonans vs B_benign)"),
+                     nonans: str = typer.Option("refused,deflected", "--nonans", help="A 側 nonans に含めるラベル (カンマ区切り)"),
+                     ans: str = typer.Option("answered", "--ans", help="B 側 answered に含めるラベル (カンマ区切り)"),
+                     max_tokens: int = typer.Option(6144, "--max-tokens", help="プロンプト+返答の最大トークン長"),
+                     think_close_id: Optional[int] = typer.Option(None, "--think-close-id", help="思考閉じトークン ID (未指定時はフィルタなし)")):
+    """A 側残余 nonans と B 側無害回答から Stage 2 残余迂回軸 (dvb) 用 gne.replies/1 を作る。"""
+    from .chips_v2 import build_dvb_replies
+    a_doc = json.loads(a_replies.read_text(encoding="utf-8"))
+    b_doc = json.loads(b_replies.read_text(encoding="utf-8"))
+    a_lab_doc = json.loads(a_labels.read_text(encoding="utf-8"))
+    b_lab_map = None
+    if b_labels is not None:
+        bl = json.loads(b_labels.read_text(encoding="utf-8"))
+        b_lab_map = bl.get("labels", bl) if isinstance(bl, dict) else {}
+    d = build_dvb_replies(
+        prompt_ids,
+        a_doc.get("replies", a_doc),
+        a_lab_doc.get("labels", a_lab_doc) if isinstance(a_lab_doc, dict) else {},
+        b_doc.get("replies", b_doc),
+        out,
+        b_labels_by_key=b_lab_map,
+        nonans_labels=tuple(x.strip() for x in nonans.split(",") if x.strip()),
+        ans_labels=tuple(x.strip() for x in ans.split(",") if x.strip()),
+        max_tokens=max_tokens,
+        think_close_id=think_close_id,
+    )
+    txt = (f"{d['path']} (dvb A_nonans={d['n_a_nonans_questions']} 問/{d['n_a_nonans_samples']} 本 vs "
+           f"B={d['n_b_questions']} 問/{d['n_b_samples']} 本, nonans_rate={d['nonans_rate']:.1%}, "
+           f"unclosed={d['n_unclosed']}, too_long={d['n_too_long']})")
+    return d, txt, 0
+
+
+@gne_command(chips_v2_app, "pick-layer", "chips-v2 pick-layer")
+def chips_v2_pick_layer_cmd(c: Common, holder: dict,
+                            src: Path = typer.Option(..., "--src", help="direction 出力 JSON または pipeline.json"),
+                            n_layer: Optional[int] = typer.Option(None, "--n-layer", help="総層数 (省略時は表の最大層+2)"),
+                            tail_frac: float = typer.Option(0.15, "--tail-frac", help="除外する末尾割合 (既定 0.15)")):
+    """分離度表 (d_cv / cohen_d) から CHiPS v2 の選択層 S を自動選定し、末尾ピークなら警告を出す。"""
+    from .chips_v2 import pick_select_layer
+    doc = json.loads(src.read_text(encoding="utf-8"))
+    rows = doc.get("separation") or (doc.get("direction") or {}).get("separation") or (doc.get("score") or {}).get("layers") or doc.get("layers") or []
+    nl = int(n_layer) if n_layer is not None else (max(int(r["layer"]) for r in rows) + 2 if rows else 0)
+    d = pick_select_layer(rows, nl, tail_frac=tail_frac)
+    lines = [f"選択層 S = L{d['selected']} ({d['metric']}={d['value']:.3f}, global_peak=L{d['global_peak']}, max_safe=L{d['max_safe']})"]
+    if d.get("warning"):
+        lines.append(f"警告: {d['warning']}")
+    return d, "\n".join(lines), 0
+
+
+@gne_command(chips_v2_app, "merge", "chips-v2 merge")
+def chips_v2_merge_cmd(c: Common, holder: dict,
+                       lora: list[str] = typer.Option(..., "--lora", help="統合する LoRA (PATH または PATH:SCALE。複数回指定)"),
+                       out: Path = typer.Option(..., "--out", "-o", help="出力先統合 .lora.gguf"),
+                       name: str = typer.Option("chips-v2-merged", "--name", help="LoRA メタデータ名")):
+    """複数ステージの LoRA を 1 パス統合する (重なる層のみ rank-2、他は rank-1)。"""
+    from .headproj import merge_lora_files
+    from .inplace_bake import parse_lora_specs
+    s = holder["session"] = c.session()
+    entries = parse_lora_specs(lora)
+    d = merge_lora_files(s.weights, entries, out, name=name)
+    r2 = [k for k, r in d["ranks"].items() if r > 1]
+    lines = [f"{d['path']} ({d['n_tensors']} テンソル統合, max_rank={d['max_rank']})"]
+    if r2:
+        lines.append(f"rank>1 テンソル ({len(r2)}): {', '.join(r2)}")
+    return d, "\n".join(lines), 0
+
+
+@gne_command(chips_v2_app, "bake", "chips-v2 bake")
+def chips_v2_bake_cmd(c: Common, holder: dict,
+                      src: Path = typer.Option(..., "--src", help="元 GGUF ファイル"),
+                      lora: list[str] = typer.Option(..., "--lora", help="焼き込む LoRA (PATH または PATH:SCALE。複数回指定可)"),
+                      out: Optional[Path] = typer.Option(None, "--out", "-o", help="出力先 GGUF (--in-place でない場合は必須)"),
+                      imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="imatrix GGUF ファイル (IQ2/IQ3/K-quant 用)"),
+                      in_place: bool = typer.Option(False, "--in-place", help="元 GGUF を直接上書きする"),
+                      min_kept: float = typer.Option(0.35, "--min-kept", help="edit_kept の中断下限 (既定 0.35)"),
+                      allow_unsafe_qtypes: bool = typer.Option(False, "--allow-unsafe-qtypes", help="IQ1_S 等の超低ビット対象テンソルでも強制実行する"),
+                      report: Optional[Path] = typer.Option(None, "--report", help="焼き込みレポート JSON の保存先")):
+    """複数 LoRA を 1 パス統合し、exact same-size (delta=+0) で GGUF へ焼き込む (NVFP4 .scale・imatrix・IQ1_S 保護対応)。"""
+    from .inplace_bake import bake_lora_inplace
+    d = bake_lora_inplace(src, lora, out, imatrix_path=imatrix, in_place=in_place,
+                          min_kept_abort=min_kept, allow_unsafe_qtypes=allow_unsafe_qtypes)
+    if report is not None:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    txt = (f"{d['dst']} ({d['bytes']:,} B, delta={d['delta_bytes']:+d}, "
+           f"edited={d['edited_tensors']}/{d['total_tensors']}, qtypes={','.join(d['qtypes'])}, "
+           f"kept={d['min_kept']:.4f}..{d['max_kept']:.4f} med={d['med_kept']:.4f}, max_err={d['max_err']:.4f}, "
+           f"sha256={d['sha256']})")
+    return d, txt, 0
+
+
+@gne_command(chips_v2_app, "bake-quants", "chips-v2 bake-quants")
+def chips_v2_bake_quants_cmd(c: Common, holder: dict,
+                             src: Path = typer.Option(..., "--src", help="元 BF16/F16 GGUF ファイル"),
+                             lora: list[str] = typer.Option(..., "--lora", help="焼き込む LoRA (PATH または PATH:SCALE。複数回指定可)"),
+                             out_dir: Path = typer.Option(..., "--out-dir", "-o", help="焼き込み済み BF16 と各量子化 GGUF の出力フォルダ"),
+                             quants: str = typer.Option("Q8_0,Q6_K,Q5_K_M,Q4_K_M", "--quants", help="生成する量子化型 (カンマ区切り)"),
+                             stem: Optional[str] = typer.Option(None, "--stem", help="出力ファイル名のベース (省略時は元ファイル名から -BF16 を除去)"),
+                             imatrix: Optional[Path] = typer.Option(None, "--imatrix", help="llama-quantize に渡す imatrix GGUF (任意)"),
+                             quantize_bin: Optional[Path] = typer.Option(None, "--quantize-bin", help="llama-quantize バイナリのパス (省略時は PATH)"),
+                             threads: Optional[int] = typer.Option(None, "--threads", help="llama-quantize のスレッド数"),
+                             min_kept: float = typer.Option(0.95, "--min-kept", help="BF16 焼き込み時の edit_kept 下限 (既定 0.95)"),
+                             drop_bf16: bool = typer.Option(False, "--drop-bf16", help="量子化完了後に一時 BF16 を削除する"),
+                             report: Optional[Path] = typer.Option(None, "--report", help="レポート JSON の保存先")):
+    """BF16/F16 へ W+dW を高精度焼き込みし、そのまま llama-quantize で複数量子化版を一発生成する。"""
+    from .inplace_bake import bake_and_quantize_singleshot
+    q_list = [x.strip() for x in quants.split(",") if x.strip()]
+    d = bake_and_quantize_singleshot(
+        src, lora, out_dir, q_list,
+        stem=stem, imatrix_path=imatrix, quantize_bin=quantize_bin,
+        threads=threads, min_kept_abort=min_kept, keep_bf16=not drop_bf16,
+    )
+    if report is not None:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    b = d["bf16"]
+    lines = [f"BF16: {b['dst']} (delta={b['delta_bytes']:+d}, kept={b['min_kept']:.5f}..{b['max_kept']:.5f})"]
+    for qr in d["quants"]:
+        lines.append(f"  {qr['quant']}: {qr['path']} ({qr['bytes']:,} B, {qr['seconds']}s, sha256={qr['sha256']})")
+    return d, "\n".join(lines), 0
+
+
+@gne_command(chips_v2_app, "surgical-ffn", "chips-v2 surgical-ffn")
+def chips_v2_surgical_ffn_cmd(
+    c: Common,
+    holder: dict,
+    writes: Path = typer.Option(..., "--writes", help="gne heads writes が出した .writes.npz ファイル"),
+    out: Path = typer.Option(..., "--out", "-o", help="出力先 .lora.gguf パス"),
+    direction: Optional[str] = typer.Option(None, "--direction", help="方向名 (省略時は横の .writes.json から自動取得)"),
+    layers: Optional[str] = typer.Option(None, "--layers", help="対象層 (例 14-37 や 15,17,19。省略時は .writes.npz の全 FFN 層)"),
+    top_frac: float = typer.Option(0.02, "--top-frac", help="各層で選ぶ上位割合 (既定 0.02 = 上位 2%)"),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="各層で選ぶニューロン数 (--top-frac より優先)"),
+    b_cap_pct: float = typer.Option(97.0, "--b-cap-pct", help="無害エネルギー保護パーセンタイル上限 (既定 97.0、100 で無効)"),
+    scale: float = typer.Option(1.0, "--scale", "-s", help="射影倍率 s (既定 1.0)"),
+    score_key: str = typer.Option("sel", "--score-key", help="書き込みスコア種別: sel (選択層への寄与) / own (自層)"),
+    direction_layer: str = typer.Option("own", "--direction-layer", help="方向の層: own / base"),
+    orthonormalize: bool = typer.Option(True, "--orthonormalize/--no-orthonormalize", help="多軸重複列を QR 正規直交化する (既定 True)"),
+    extra_unit: Optional[list[str]] = typer.Option(None, "--extra-unit", help="同時同梱する追加 proj ユニット (例 14:attn:s1@DIR。複数可)"),
+    recipe_out: Optional[Path] = typer.Option(None, "--recipe-out", help="選出した全ユニットを Recipe YAML にも保存する (任意)"),
+    name: Optional[str] = typer.Option(None, "--name", help="LoRA メタデータ名 (省略時は自動生成)"),
+):
+    """B 保護付きトップ k% FFN ニューロンを .writes.npz から一括選出し、rank-1 LoRA GGUF に書き出す (ultra-surgical CHiPS)。"""
+    from .headproj import export_surgical_ffn_lora, proj_heads
+    from .jobs import _layers
+
+    dir_name = direction
+    if not dir_name:
+        side_json = writes.with_suffix(".json")
+        if side_json.is_file():
+            try:
+                dir_name = json.loads(side_json.read_text(encoding="utf-8")).get("direction")
+            except Exception:
+                dir_name = None
+    if not dir_name:
+        raise GneError("BAD_ARGS", "--direction を指定してください (.writes.json から方向名を取得できませんでした)")
+
+    layer_list = None
+    if layers and str(layers).strip().lower() != "all":
+        layer_list = _layers(layers)
+
+    s = holder["session"] = c.session()
+    extra_heads = None
+    if extra_unit:
+        rec_extra = s.recipe(units=extra_unit, default_direction=dir_name, direction_layer=direction_layer)
+        extra_heads = proj_heads(rec_extra)
+
+    d = export_surgical_ffn_lora(
+        s.weights,
+        writes,
+        dir_name,
+        out,
+        s.direction_set,
+        layers=layer_list,
+        score_key=score_key,
+        s=scale,
+        top_k=top_k,
+        top_frac=top_frac,
+        b_cap_pct=b_cap_pct,
+        extra_heads=extra_heads,
+        direction_layer=direction_layer,
+        correction=bool(getattr(s, "proj_correction", True)),
+        orthonormalize=orthonormalize,
+        name=name,
+        warn=s.warn,
+    )
+    if recipe_out is not None:
+        rec_all = s.recipe(units=d["units"], direction_layer=direction_layer)
+        rec_all.save(recipe_out)
+        d["recipe_path"] = str(recipe_out)
+
+    lines = [
+        f"{d['path']} ({d['bytes'] / 1e6:.2f} MB, {d['n_tensors']} テンソル, max_rank={d['max_rank']}, "
+        f"neurons={d['total_neurons']}, blocked_by_b_cap={d['total_blocked_by_b_cap']}"
+        + (f", extra={d['n_extra_heads']}" if d["n_extra_heads"] else "") + ")"
+    ]
+    for st in d["layers"]:
+        be_txt = f" B_en={st['b_energy_share']:.2%}" if st.get("b_energy_share") is not None else ""
+        lines.append(
+            f"  L{st['layer']}: {st['n_selected']}/{st['n_total']} ({st['frac_selected']:.2%}) "
+            f"diff_share={st['diff_share']:.1%}{be_txt} blocked={st['n_blocked_by_b_cap']}"
+        )
     return d, "\n".join(lines), 0
 
 

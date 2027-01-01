@@ -120,8 +120,9 @@ class Weights:
         self.meta = self._read_meta()
         # 同じ層を 2 回実行する arch(sensenova_loop): 2 回目の層の名前で、重みを持つ層のテンソルを引けるようにする(loop.py)。
         # 2 回目の名前を持つ llama.cpp(回ごとの名前)を使うときは、per_visit_names を立てる(LoRA の名前を写し替えない)
-        from .loop import plan_of
+        from .loop import elastic_plan_of, plan_of
         self.loop = plan_of(self.field, self.meta.arch)
+        self.elastic_loop = elastic_plan_of(self.field, self.meta.arch)
         # Inkling 2(inkling.py): 層の並びだけを読む。重みの中身を読む処理(ニューロン・専門家・ヘッド・出力層)は止める
         from .inkling import plan_of as inkling_plan_of
         self.inkling = inkling_plan_of(self.field, self.meta.arch)
@@ -267,13 +268,17 @@ class Weights:
         hc = int(self.field(f"{m.arch}.hyper_connection.count", 0) or 0)
         if hc:
             out.append(f"残差が {hc} 本の流れです(hyper-connections): 残差は流れの平均で読みます")
-        if m.arch == "qwen4exp":
-            out.append("qwen4exp のグラフは control vector を読みません: add と方向の押し方は使えません。gain・射影(proj)は LoRA で動きます")
+        from .engine import NO_CVEC
+        if m.arch in NO_CVEC:
+            out.append(f"{m.arch} のグラフは control vector を読みません: add と方向の押し方は使えません。gain・射影(proj)は LoRA で動きます")
         if self.loop is not None:
             lp = self.loop
             out.append(f"層 {lp.lo1}〜{lp.lo2 - 1} を 2 回続けて実行します(実行順の層 {lp.lo2}〜{lp.hi2 - 1} は、層 {lp.lo1}〜{lp.lo2 - 1} の"
                        "重みをもう一度使う 2 回目)。重みの書き換え(LoRA・焼き込み)は両方の回に効きます。各回の中では残差が 2 本の流れなので、"
                        "残差は 2 本の平均で読みます")
+        if self.elastic_loop is not None:
+            elp = self.elastic_loop
+            out.append(f"{elp.summary()}。繰り返しブロック blk.{elp.rec_start}〜{elp.rec_end - 1} への LoRA・焼き込みは全 K ループに共有適用されます")
         try:
             qtype = GGMLQuantizationType[m.ffn_down_qtype]
             if not dequantizable(qtype):
@@ -452,9 +457,27 @@ class Weights:
         """shared expert の W_down (n_embd, n_ff_shexp)。"""
         self._internal("専門家の重みを読む処理")
         from .steer import GneError
-        name = f"blk.{L}.ffn_down_shexp.weight"
+        name = f"blk.{self.stored(L)}.ffn_down_shexp.weight"
         if not self.has_tensor(name):
             raise GneError("BAD_RECIPE", f"層 {L} に shared expert はありません")
+        return tensor_to_f32(self.tensor(name))
+
+    def latent_up_name(self, L: int) -> str | None:
+        """MoE latent bottleneck 出口のテンソル名 (nemochonk: ffn_latent_up / hy_v4_flash: ffn_routed_up)。"""
+        st_L = self.stored(L)
+        for base in ("ffn_latent_up", "ffn_routed_up"):
+            name = f"blk.{st_L}.{base}.weight"
+            if self.has_tensor(name):
+                return name
+        return None
+
+    def latent_up(self, L: int) -> np.ndarray:
+        """MoE latent bottleneck 出口の W_latent_up (n_embd, n_latent)(nemochonk / hy_v4_flash)。"""
+        self._internal("専門家の重みを読む処理")
+        from .steer import GneError
+        name = self.latent_up_name(L)
+        if name is None:
+            raise GneError("BAD_RECIPE", f"層 {L} に ffn_latent_up / ffn_routed_up はありません")
         return tensor_to_f32(self.tensor(name))
 
     def shexp_up(self, L: int) -> np.ndarray:

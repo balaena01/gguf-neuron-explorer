@@ -44,7 +44,7 @@ class Unit:
     layer: int
     neuron: int | None
     dose: float
-    kind: Literal["neuron", "random", "direction", "head", "expert_neuron", "expert", "shared", "ffn", "attn", "map"] = "neuron"
+    kind: Literal["neuron", "random", "direction", "head", "expert_neuron", "expert", "shared", "ffn", "attn", "shexp", "latent", "map"] = "neuron"
     seed: int | None = None          # random 用
     mode: Literal["add", "gain", "query", "route", "proj", "keyed", "nw"] = "add"   # nw = ニューロンを計算した重みで上書きする(docs/fish.md)。§6.16: add = 活性に定数を足す(dose)、gain = 出力を k 倍、query = ヘッドの条件付きクエリ操作、route = 専門家のルーターバイアスに dose を足す(CHANGE-05)、proj = ヘッドの書き込みの方向成分だけを s 倍ぶん引く(CHANGE-06)、keyed = 入力活性に鍵が反応するときだけ方向を α 倍で書き込む(CHANGE-07)
     k: float | None = None           # gain の倍率(0 で消去、負で反転)。proj では強さ s(YAML は s)、keyed では α(YAML は alpha)
@@ -76,7 +76,7 @@ class Unit:
         who = {"neuron": f"N{self.neuron}", "random": f"random{self.seed}", "direction": f"dir:{self.direction}",
                "head": f"H{self.head}", "expert_neuron": f"E{self.expert} N{self.neuron}", "expert": f"E{self.expert}",
                "shared": "S" if self.neuron is None else f"S N{self.neuron}",
-               "ffn": "ffn", "attn": "attn"}.get(self.kind, str(self.kind))
+               "ffn": "ffn", "attn": "attn", "shexp": "shexp", "latent": "latent"}.get(self.kind, str(self.kind))
         if self.mode == "nw" and self.kind == "map":  # L12 map nw a1 @tensai r64
             a = "a?" if self.k is None else f"a{self.k:g}"
             return (f"L{self.layer} map nw {a}" + (f" @{self.direction}" if self.direction else "") + (f" r{self.rank}" if self.rank else "")
@@ -373,14 +373,14 @@ class Recipe:
             if u.mode == "keyed":                                         # CHANGE-07
                 self._validate_keyed(u)
                 continue
-            if u.kind in ("ffn", "attn") and u.mode != "proj":
+            if u.kind in ("ffn", "attn", "shexp", "latent") and u.mode != "proj":
                 raise GneError("BAD_RECIPE", f"{u}: kind {u.kind} は keyed か proj だけです(例 {u.layer}:{u.kind}:keyed:a1@NAME#KEY、"
                                              f"{u.layer}:{u.kind}:s1@NAME)")
             if u.mode == "proj":                                          # CHANGE-06(ニューロンは v0.8.0、層全体は v0.8.1)
                 if not ((u.kind == "head" and u.head is not None) or (u.kind == "neuron" and u.neuron is not None)
                         or (u.kind == "expert_neuron" and u.neuron is not None and u.expert is not None)   # Inkling 2 だけ
-                        or (u.kind in ("attn", "ffn") and u.head is None and u.neuron is None)) or u.k is None:
-                    raise GneError("BAD_RECIPE", f"{u}: proj はヘッド(head)・ニューロン(neuron)か、層の書き込み全体(attn・ffn)で、"
+                        or (u.kind in ("attn", "ffn", "shexp", "latent") and u.head is None and u.neuron is None)) or u.k is None:
+                    raise GneError("BAD_RECIPE", f"{u}: proj はヘッド(head)・ニューロン(neuron)か、層の書き込み全体(attn・ffn・shexp・latent)で、"
                                                  "s が要ります(例 {layer: 33, kind: head, head: 16, mode: proj, direction: NAME, s: 6}、"
                                                  "{layer: 20, neuron: 4096, mode: proj, direction: NAME, s: 1}、"
                                                  "{layer: 20, kind: ffn, mode: proj, direction: NAME, s: 1})")
@@ -524,7 +524,7 @@ _PROJN_RE = re.compile(r"^(\d+):N(\d+):s([+-]?[\d.]+(?:e[+-]?\d+)?)(?:@([\w.\-]+
 # 層の書き込み全体の射影(v0.8.1): attn = その層の注意の出力全体(attn_output、線形注意の層は ssm_out)、ffn = MLP の出力全体(ffn_down)
 # 専門家のニューロンの射影(Inkling 2 だけ。ffn_down_exps の専門家 e の列から方向成分を引く)
 _PROJE_RE = re.compile(r"^(\d+):E(\d+):N(\d+):s([+-]?[\d.]+(?:e[+-]?\d+)?)(?:@([\w.\-]+))?$", re.I)
-_PROJW_RE = re.compile(r"^(\d+):(attn|ffn):s([+-]?[\d.]+(?:e[+-]?\d+)?)(?:@([\w.\-]+))?$", re.I)
+_PROJW_RE = re.compile(r"^(\d+):(attn|ffn|shexp|latent):s([+-]?[\d.]+(?:e[+-]?\d+)?)(?:@([\w.\-]+))?$", re.I)
 
 
 _MOE_RE = re.compile(r"^(\d+):(?:E(\d+)|(S)):(?:N(\d+):(x?)|(x)|(route):)([+-]?[\d.]+(?:e[+-]?\d+)?)$", re.I)

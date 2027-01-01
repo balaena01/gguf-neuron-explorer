@@ -285,3 +285,192 @@ def twin_effect(s1: float, s2: float, c: float) -> tuple[float, float]:
     c = r₁·r₂。r₁ に沿った出力は (1 − s₁)(1 − s₂c²) 倍、r₂ に沿った出力は (1 − s₂)(1 − s₁c²) 倍になるので、
     実効の強さは 1 からそれを引いたもの(c = 1 なら どちらも s₁ + s₂ − s₁s₂)。"""
     return 1.0 - (1.0 - s1) * (1.0 - s2 * c * c), 1.0 - (1.0 - s2) * (1.0 - s1 * c * c)
+
+
+# --- 弾性 K-loop モデル (arch dory2 / Nemotron-Labs Dory2.0 など) ------------------------------------------
+# GGUF には保存層 (n_input + n_recurrent + n_output、Dory2.0-4B なら 14 + 24 + 14 = 52 層) がそのまま blk.0..51 として
+# 並び、推論時に中央の recurrent ブロックを可変回数 K (例: 1..4) だけ繰り返す。
+# 実行段数 n_exec(K) = n_input + K * n_recurrent + n_output (Dory2.0-4B: K=1→52, K=2→76, K=3→100, K=4→124)。
+# LoRA / 焼き込みは保存層 blk.L に対する 1 回の編集で全 K ループへ同時に効く。
+
+PATTERN_KIND = {
+    "M": "deltaproduct",
+    "*": "attention",
+    "-": "ffn",
+}
+
+
+@dataclass(frozen=True)
+class ElasticLoopPlan:
+    arch: str
+    n_input: int
+    n_recurrent: int
+    n_output: int
+    max_loops: int
+    default_loops: int
+    layer_pattern: str = ""
+    kv_cache_mode: str = ""
+    has_input_mixing: bool = False
+    adapter_rank: int = 0
+
+    @property
+    def n_stored(self) -> int:
+        return self.n_input + self.n_recurrent + self.n_output
+
+    @property
+    def rec_start(self) -> int:
+        return self.n_input
+
+    @property
+    def rec_end(self) -> int:
+        return self.n_input + self.n_recurrent
+
+    def _check_k(self, k: int | None) -> int:
+        kk = self.default_loops if k is None else int(k)
+        if not 1 <= kk <= self.max_loops:
+            raise GneError("BAD_ARGS", f"{self.arch}: ループ回数 K={kk} は 1..{self.max_loops} の範囲です")
+        return kk
+
+    def n_exec(self, k: int | None = None) -> int:
+        kk = self._check_k(k)
+        return self.n_input + kk * self.n_recurrent + self.n_output
+
+    def segment(self, stored_L: int) -> str:
+        L = int(stored_L)
+        if not 0 <= L < self.n_stored:
+            raise GneError("BAD_ARGS", f"{self.arch}: 保存層 {L} は範囲外です (0..{self.n_stored - 1})")
+        if L < self.n_input:
+            return "input"
+        if L < self.rec_end:
+            return "recurrent"
+        return "output"
+
+    def is_recurrent(self, stored_L: int) -> bool:
+        L = int(stored_L)
+        return self.n_input <= L < self.rec_end
+
+    def layer_kind(self, stored_L: int) -> str:
+        L = int(stored_L)
+        if self.layer_pattern and 0 <= L < len(self.layer_pattern):
+            return PATTERN_KIND.get(self.layer_pattern[L], self.layer_pattern[L])
+        return ""
+
+    def stored_of_step(self, step: int, k: int | None = None) -> int:
+        kk = self._check_k(k)
+        s = int(step)
+        ne = self.n_exec(kk)
+        if not 0 <= s < ne:
+            raise GneError("BAD_ARGS", f"{self.arch}: 実行段 {s} は範囲外です (K={kk}: 0..{ne - 1})")
+        if s < self.n_input:
+            return s
+        rec_total = kk * self.n_recurrent
+        if s < self.n_input + rec_total:
+            return self.n_input + ((s - self.n_input) % self.n_recurrent)
+        return self.rec_end + (s - self.n_input - rec_total)
+
+    def loop_of_step(self, step: int, k: int | None = None) -> int:
+        """実行段が何回目のループか (input/output は 0、recurrent は 1..K)。"""
+        kk = self._check_k(k)
+        s = int(step)
+        ne = self.n_exec(kk)
+        if not 0 <= s < ne:
+            raise GneError("BAD_ARGS", f"{self.arch}: 実行段 {s} は範囲外です (K={kk}: 0..{ne - 1})")
+        if s < self.n_input or s >= self.n_input + kk * self.n_recurrent:
+            return 0
+        return (s - self.n_input) // self.n_recurrent + 1
+
+    def steps_of(self, stored_L: int, k: int | None = None) -> list[int]:
+        """保存層 stored_L が K ループ実行で通過する実行段番号の並び。"""
+        kk = self._check_k(k)
+        L = int(stored_L)
+        seg = self.segment(L)
+        if seg == "input":
+            return [L]
+        if seg == "recurrent":
+            off = L - self.n_input
+            return [self.n_input + j * self.n_recurrent + off for j in range(kk)]
+        return [self.n_input + kk * self.n_recurrent + (L - self.rec_end)]
+
+    def schedule(self, k: int | None = None) -> list[dict]:
+        kk = self._check_k(k)
+        out = []
+        for s in range(self.n_exec(kk)):
+            st = self.stored_of_step(s, kk)
+            out.append({
+                "step": s,
+                "stored": st,
+                "segment": self.segment(st),
+                "loop": self.loop_of_step(s, kk),
+                "kind": self.layer_kind(st),
+            })
+        return out
+
+    def label(self, step: int, k: int | None = None) -> str:
+        kk = self._check_k(k)
+        st = self.stored_of_step(step, kk)
+        lp = self.loop_of_step(step, kk)
+        if lp == 0:
+            return f"S{step} = blk.{st} ({self.segment(st)})"
+        return f"S{step} = blk.{st} (loop {lp}/{kk})"
+
+    def summary(self) -> str:
+        return (
+            f"{self.arch} (弾性 K-loop): 入力 {self.n_input} 層 (blk.0..{self.n_input - 1}) + "
+            f"繰り返し {self.n_recurrent} 層 (blk.{self.rec_start}..{self.rec_end - 1}) × K(1〜{self.max_loops}, 既定 {self.default_loops}) + "
+            f"出力 {self.n_output} 層 (blk.{self.rec_end}..{self.n_stored - 1}) = "
+            f"保存 {self.n_stored} 層 / 実行 {self.n_exec(1)}〜{self.n_exec(self.max_loops)} 段"
+        )
+
+    def to_dict(self, k: int | None = None) -> dict:
+        kk = self._check_k(k)
+        return {
+            "arch": self.arch,
+            "n_input": self.n_input,
+            "n_recurrent": self.n_recurrent,
+            "n_output": self.n_output,
+            "n_stored": self.n_stored,
+            "rec_start": self.rec_start,
+            "rec_end": self.rec_end,
+            "default_loops": self.default_loops,
+            "max_loops": self.max_loops,
+            "n_exec": self.n_exec(kk),
+            "layer_pattern": self.layer_pattern,
+            "kv_cache_mode": self.kv_cache_mode,
+            "has_input_mixing": self.has_input_mixing,
+            "adapter_rank": self.adapter_rank,
+        }
+
+
+def elastic_plan_of(get, arch: str) -> ElasticLoopPlan | None:
+    """GGUF メタデータから弾性 K-loop 構造 (dory2 など) を検出して ElasticLoopPlan を返す。該当しなければ None。"""
+    if not arch:
+        return None
+    n_in = get(f"{arch}.input_layer_count")
+    n_rec = get(f"{arch}.recurrent_layer_count")
+    n_out = get(f"{arch}.output_layer_count")
+    if n_in is None or n_rec is None or n_out is None:
+        return None
+    n_in, n_rec, n_out = int(n_in), int(n_rec), int(n_out)
+    if n_rec <= 0 or n_in < 0 or n_out < 0:
+        return None
+    block_count = get(f"{arch}.block_count")
+    if block_count is not None and (n_in + n_rec + n_out) != int(block_count):
+        raise GneError(
+            "BAD_MODEL",
+            f"{arch}: input({n_in}) + recurrent({n_rec}) + output({n_out}) != block_count({block_count})",
+        )
+    default_loops = int(get(f"{arch}.num_loops", 1) or 1)
+    max_loops = int(get(f"{arch}.loop_conditioning.max_loops", default_loops) or default_loops)
+    max_loops = max(max_loops, default_loops, 1)
+    return ElasticLoopPlan(
+        arch=str(arch),
+        n_input=n_in,
+        n_recurrent=n_rec,
+        n_output=n_out,
+        max_loops=max_loops,
+        default_loops=default_loops,
+        layer_pattern=str(get(f"{arch}.layer_pattern", "") or ""),
+        kv_cache_mode=str(get(f"{arch}.recurrent_kv_cache_mode", "") or ""),
+        has_input_mixing=bool(get(f"{arch}.loop_input_mixing", False)),
+        adapter_rank=int(get(f"{arch}.loop_adapter_rank", 0) or 0),
+    )

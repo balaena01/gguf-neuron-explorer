@@ -51,9 +51,12 @@ class Capture:
         self.duplicates: set[str] = set()   # 1 つのグラフに同名ノードが複数あった名前(先に来た方を採った)
         self._first: str | None = None      # いまのグラフの先頭ノードの名前
         self.skipped: dict[str, str] = {}   # F32 以外・非連続で回収できなかった名前 → 理由
-        # 残差が複数本の arch(qwen4exp の hyper-connections)では層の出力が l_last-L = [n_embd, hc, T]。
+        # 残差が複数本の arch(qwen4exp・nemochonk の hyper-connections):
+        # - qwen4exp: l_last-L = ggml [n_embd, hc, T] → numpy (T * hc, n_embd)
+        # - nemochonk: l_out-L = ggml [hc, n_embd * T] → numpy (T * n_embd, hc) (hc_embd = n_embd で見分ける)
         # 本数を入れると l_out-L という名前で流れの平均(n_tokens, n_embd)を返す。他のコードは今までどおり l_out-L を見ればよい
         self.hc_streams = 0
+        self.hc_embd = 0
         # 同じ層を 2 回実行する arch(sensenova_loop。loop.py): 各回の中では残差が 2 本の流れ。
         # 公式の改造版(OpenSenseNova/llama.cpp)に third_party/sensenova-loop/official の 0001 を当てると、グラフの名前がそのまま
         # ふつうの名前になる(l_out = 2 本の平均、attn_residual・attn_post_norm = MLP の入力、mhc_*_gates = ルーターの値)。
@@ -261,10 +264,18 @@ class Capture:
             # ggml は ne0 が最内側: [ne0, ne1(, ...)] → numpy (nrows, ne0)
             arr = buf.reshape(nrows, nelem // nrows)
             if self.hc_streams and name.startswith("l_out-"):
-                raw = "hc_streams-" + name[6:]               # 流れを並べたまま(行 = トークン × 流れ)。欲しいと言ったときだけ残す
+                raw = "hc_streams-" + name[6:]               # 流れを並べたまま。欲しいと言ったときだけ残す
                 if self._wanted(raw) and raw not in self._step:
                     self._step[raw] = arr
-                arr = arr.reshape(nrows // self.hc_streams, self.hc_streams, -1).mean(axis=1)
+                if arr.shape[1] == self.hc_streams and self.hc_embd > 0:
+                    # nemochonk: ggml [hc, n_embd * T] → numpy (T * n_embd, hc) → (T, n_embd, hc) の流れ平均
+                    if nrows % self.hc_embd != 0:
+                        self.skipped[name] = f"hc_streams shape mismatch ({arr.shape}, n_embd={self.hc_embd})"
+                        return True
+                    arr = arr.reshape(nrows // self.hc_embd, self.hc_embd, self.hc_streams).mean(axis=2)
+                else:
+                    # qwen4exp: ggml [n_embd, hc, T] → numpy (T * hc, n_embd) → (T, hc, n_embd) の流れ平均
+                    arr = arr.reshape(nrows // self.hc_streams, self.hc_streams, -1).mean(axis=1)
             self._store(name, arr)
             return True
         except Exception as e:  # noqa: BLE001  コールバック内の例外は C 側に投げられない

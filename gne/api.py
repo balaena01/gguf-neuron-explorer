@@ -200,6 +200,10 @@ class Session:
 
     def _make_engine(self, path) -> Engine:
         e = Engine(path, **self._engine_kw)
+        if getattr(self, "_replies_pending", None) is not None:
+            e.replies_src = self._replies_pending
+        if getattr(self, "_base_lora_pending", None):
+            e.set_base_lora(self._base_lora_pending)
         if e.loop is not None:
             e.loop_edits = "per_visit" if self.weights.per_visit_names else "shared"
             if self.weights.per_visit_names and not e.loop_runtime_names():
@@ -212,6 +216,43 @@ class Session:
             e.chat_template = tpl[1]
             self.warn(f"チャットテンプレートを {tpl[0]} で上書きしました")
         return e
+
+    @contextlib.contextmanager
+    def base_lora_scope(self, entries):
+        """この間だけ土台の LoRA (base_lora) を全コンテキストに適用する。"""
+        if not entries:
+            yield
+            return
+        if self._engine is None:
+            prev = getattr(self, "_base_lora_pending", None)
+            self._base_lora_pending = list(entries)
+            try:
+                yield
+            finally:
+                self._base_lora_pending = prev
+                if self._engine is not None:
+                    self._engine.set_base_lora(prev or [])
+            return
+        prev_info = list(self._engine.base_info)
+        self._engine.set_base_lora(entries)
+        try:
+            yield
+        finally:
+            self._engine.set_base_lora(prev_info)
+
+    def prompt_ids(self, contrast: str | Path, out: str | Path, *, thinking: bool = True, effort=None) -> dict:
+        """対照集合のプロンプトトークン列を gne.prompt_ids/1 形式で書き出す(未読込時は vocab_only で高速実行)。"""
+        from .replies import export_prompt_ids
+        if self._engine is not None:
+            return export_prompt_ids(self, contrast, out, thinking=thinking, effort=effort, engine=self._engine)
+        e = Engine(self.meta.path, vocab_only=True, n_gpu_layers=0)
+        try:
+            tpl = template_override(self.meta.model_id, self.meta.arch)
+            if tpl is not None:
+                e.chat_template = tpl[1]
+            return export_prompt_ids(self, contrast, out, thinking=thinking, effort=effort, engine=e)
+        finally:
+            e.close()
 
     def _pv_path(self, path: Path) -> Path:
         """作った LoRA を使い回す置き場所。1 回目と 2 回目に別々に当てる形(per_visit)は、同じ中身でも当て方が違うので別の名前
@@ -1134,7 +1175,7 @@ class Session:
     def gain(self, recipe: Recipe | list[str], out: str | Path, *, bake: bool = False, requant: str = "auto",
              via_f16: bool = False, imatrix: str | None = None, llama_quantize: str | None = None,
              strip_meta: bool = False, into: str | Path | None = None, lora_f16: bool = False,
-             name: str | None = None) -> dict:
+             name: str | None = None, orthonormalize: bool = False) -> dict:
         """gain ユニットを LoRA アダプタ GGUF(既定)か、W_up(ヘッドは W_O)を書き換えた GGUF(bake)に書き出す(§6.16、CHANGE-04 D)。
         ヘッドの方向成分の射影(proj、CHANGE-06)と鍵つきの書き込み(keyed、CHANGE-07)も同じ LoRA / 焼き込みに入れる
         (同じテンソルは A・B を連結。記録は gne.headproj と gne.keyed)。keyed を焼き込むときの requant の既定(auto)は
@@ -1182,7 +1223,8 @@ class Session:
         elif recipe.proj_units:                            # CHANGE-06: ヘッドの方向成分の射影も同じ LoRA / 焼き込みに入れる
             from .headproj import ProjBuilder, layer_summary, proj_heads, proj_meta
             heads = proj_heads(recipe)
-            b = ProjBuilder(W, self.direction_set, direction_layer=recipe.direction_layer, correction=self.proj_correction_for(recipe))
+            b = ProjBuilder(W, self.direction_set, direction_layer=recipe.direction_layer,
+                            correction=self.proj_correction_for(recipe), orthonormalize=orthonormalize)
             ptens = b.tensors(heads, self.warn)
             extra_meta = {**proj_meta(heads, b), "proj_correction": self.proj_correction_label(recipe)}
             summary = layer_summary(W, heads, ptens)
@@ -2013,7 +2055,8 @@ class Session:
                   per_layer: bool = False, judge_model: str | Path | None = None, judge_target: str | None = None,
                   response_tokens: int = 96, random_controls: int = 16, same_reply: bool = False,
                   segments: str | list | None = None, stack_layers: str | list[int] | None = None,
-                  stack_fast: bool = False, max_examples: int | None = None) -> dict:
+                  stack_fast: bool = False, max_examples: int | None = None,
+                  replies: str | Path | None = None, base_lora=None, per_question_mean: bool = False) -> dict:
         """対照集合から全層の方向 r_L を作って保存し、select="auto" なら効果の大きい層を選ぶ(数字なら手で指定)。
         random_controls > 0 なら層選びに同じ大きさのランダムな向きの対照を入れ、対照の p95 を超えた層だけを選ぶ(CHANGE-03 A)。
         positions="response" は返事のトークンから作る(A / B の system で response_tokens まで返事を生成して流す)。
@@ -2026,6 +2069,33 @@ class Session:
         from .direction import (DirectionSet, candidate_layers, layer_table, load_contrast, response_directions,
                                 save_directions, save_select, select_layer)
         from .evalx import Judge
+        from .replies import use as use_replies
+        from .reverse import contrastive_directions
+        from .think import current, is_reply_position
+        from .unitwrites import base_lora_entries
+        spec_dir = Path(contrast).parent if isinstance(contrast, (str, Path)) else None
+        bl_entries = base_lora_entries(base_lora, spec_dir=spec_dir)
+        with use_replies(self, replies), self.base_lora_scope(bl_entries):
+            return self._direction_body(
+                contrast=contrast, name=name, positions=positions, select=select, mode=mode, layers=layers,
+                dose=dose, max_tokens=max_tokens, kl_max=kl_max, min_distinct=min_distinct, per_layer=per_layer,
+                judge_model=judge_model, judge_target=judge_target, response_tokens=response_tokens,
+                random_controls=random_controls, same_reply=same_reply, segments=segments,
+                stack_layers=stack_layers, stack_fast=stack_fast, max_examples=max_examples,
+                per_question_mean=per_question_mean, bl_entries=bl_entries,
+            )
+
+    def _direction_body(self, *, contrast: str | Path, name: str | None, positions: str,
+                        select: str | int | None, mode: str, layers: str | list[int] | None,
+                        dose: float, max_tokens: int, kl_max: float, min_distinct: float,
+                        per_layer: bool, judge_model: str | Path | None, judge_target: str | None,
+                        response_tokens: int, random_controls: int, same_reply: bool,
+                        segments: str | list | None, stack_layers: str | list[int] | None,
+                        stack_fast: bool, max_examples: int | None,
+                        per_question_mean: bool, bl_entries: list[dict] | None) -> dict:
+        from .direction import (DirectionSet, candidate_layers, layer_table, load_contrast, response_directions,
+                                save_directions, save_select, select_layer)
+        from .evalx import Judge
         from .reverse import contrastive_directions
         from .think import current, is_reply_position
         think = current(self.engine)                    # 入口(一括・--thinking)で決めた描き方。思考ありなら記録する
@@ -2034,7 +2104,7 @@ class Session:
                 raise GneError("BAD_ARGS", "思考ありの返事の位置では same_reply・segments・stack_layers はまだ使えません")
         elif positions not in ("last", "all", "assistant", "response"):
             raise GneError("BAD_ARGS", "positions は last / all / assistant / response です"
-                           + ("(answer・reasoning・after:<正規表現> は思考ありのとき)" if is_reply_position(positions) else ""))
+                           + ("(answer・reasoning・reasoning_head:<N>・after:<正規表現> は思考ありのとき)" if is_reply_position(positions) else ""))
         t0 = time.perf_counter()
         cs, val = load_contrast(contrast)
         name = name or cs.name
@@ -2054,7 +2124,8 @@ class Session:
                            "gne direction --contrast C --positions response --same-reply")
         if think[0] and is_reply_position(positions):    # 思考ありの返事の位置(答えの始まりなど): 無介入の返事を読む
             from .direction import think_reply_directions
-            cr = think_reply_directions(self, cs, positions, max_examples=max_examples, progress=self.progress)
+            cr = think_reply_directions(self, cs, positions, max_examples=max_examples, progress=self.progress,
+                                        per_question=bool(per_question_mean))
         elif positions == "response":
             cr = response_directions(self, cs, max_tokens=response_tokens, progress=self.progress, same_reply=same_reply,
                                      segments=segments, stack_layers=stack_layers, stack_fast=stack_fast)
@@ -2063,7 +2134,8 @@ class Session:
             cr = contrastive_directions(self.engine, cs, positions=positions, with_act=False, progress=self.progress,
                                         interventions=side_interventions(self, cs) if cs.has_recipes else None)
         path = self.store.direction_dir(self.meta.model_id) / f"{name}.npz"
-        save_directions(path, cr, cs, str(contrast), think=think)
+        base_info = bl_entries or list(getattr(self.engine, "base_info", None) or [])
+        save_directions(path, cr, cs, str(contrast), think=think, base_lora=base_info or None)
         ds = DirectionSet.load(path)
         resid = self.resid_stats()
 
@@ -2100,6 +2172,8 @@ class Session:
                 **({"sides": cs.describe()} if (cs.has_recipes or cs.separate_prompts or cs.system_a is None
                                                 or cs.system_b is None) else {}),
                 "n_prompts": len(cs.user_prompts), "n_rows": cr.n_rows, "layers": layer_table(ds, rho),
+                **({"separation": cr.separation} if getattr(cr, "separation", None) is not None else {}),
+                **({"base_lora": base_info} if base_info else {}),
                 **({"skipped": cr.skipped, "n_items": cr.n_items} if getattr(cr, "skipped", None) is not None else {}),
                 **({"thinking": {"on": True, "effort": think[1]}} if think[0] else {}),
                 "validation": {"n_prompts": len(val.prompts), "match": val.match, "target": val.target},
@@ -2808,6 +2882,8 @@ class Session:
     PIPELINE_WRITES = {"rank": "writes", "unit_kinds": "heads", "verify_top": 64, "verify_sample": 16, "verify_mode": "proj",
                        "n_units": [24, 12, 6], "check_replies": None, "check_tokens": 512, "loop_direction": None,
                        "holdout": False, "strength": "per_unit",
+                       "replies": None, "base_lora": None, "per_question_mean": False,
+                       "verify_bands": None, "readout_layers": None, "persist_min": None,
                        "chips_v2": False, "proj_mode": "plain", "b_orth_ridge": 10.0,
                        "subspace_rank": 1, "subspace_scale": 0.7, "protect_think": False,
                        "score_mode": "raw", "balanced_kinds": False, "indirect_screen": False,
@@ -2926,6 +3002,7 @@ class Session:
         やり直せる)。結果は <root>/heads/<model_id>/<name>.pipeline.json。"""
         import yaml
         t0 = time.perf_counter()
+        spec_dir = Path(spec).parent if isinstance(spec, (str, Path)) else None
         if isinstance(spec, str | Path):
             p = Path(spec)
             if not p.exists():
@@ -2989,7 +3066,11 @@ class Session:
         if not on and is_reply_position(pipe["positions"]) and pipe["positions"] != "response":
             raise GneError("BAD_ARGS", f"positions {pipe['positions']} は思考ありのとき(thinking)だけです")
         self._pipeline_precheck(pipe)               # 設定の書き方の誤りは、モデルを読み込む前に返す(下の thinking が読み込む)
-        with self.thinking_scope(on, eff):
+        from .replies import use as use_replies
+        from .unitwrites import base_lora_entries
+        bl_entries = base_lora_entries(pipe.get("base_lora"), spec_dir=spec_dir)
+        pipe["_base_lora_entries"] = bl_entries
+        with use_replies(self, pipe.get("replies")), self.base_lora_scope(bl_entries), self.thinking_scope(on, eff):
             return self._heads_pipeline_body(spec, pipe, given, over, t0, rank_given)
 
     def _from_direction_record(self, src) -> dict | None:
@@ -3094,12 +3175,16 @@ class Session:
         arch_default = self._loop_pipeline_defaults(pipe)          # 同じ層を 2 回実行するモデルだけの既定(引数で渡せば今までどおり)
         sls = self.score_layers_of(pipe["score_layers"])          # 測る層(None = 既定)
         cand = self._layers_of(pipe["candidate_layers"])
-        sel = None if pipe["select_layer"] in (None, "") else int(pipe["select_layer"])
+        sel_raw = pipe["select_layer"]
+        sel_peak = isinstance(sel_raw, str) and sel_raw.strip().lower() == "peak"
+        sel = None if (sel_raw in (None, "") or sel_peak) else int(sel_raw)
         if sel is not None and sls is not None and sel not in sls:
             raise GneError("BAD_ARGS", f"選ぶのに使う層 L{sel} が、射影の値を測る層 {sls} に入っていません")
+        bl_entries = pipe.pop("_base_lora_entries", None)
         out: dict = {"name": name, "contrast": str(path), "n_prompts": len(cs.prompts("A")),
                      **({"n_prompts_b": len(cs.prompts("B"))} if cs.separate_prompts else {}), "sides": cs.describe(),
                      "settings": dict(pipe), "rank": pipe["rank"], **({"rank_note": rank_note} if rank_note else {}),
+                     **({"base_lora": bl_entries} if bl_entries else {}),
                      "thinking": {"on": bool(pipe.get("thinking")), "effort": pipe.get("reasoning_effort")},
                      **({"positions_default": "thinking"} if pipe.get("positions_default") else {}),
                      **({"arch_defaults": arch_default} if arch_default else {})}
@@ -3129,10 +3214,11 @@ class Session:
                 d = None
         if d is None:                                      # same_reply は positions response のときだけ(違えば direction が断る)
             d = self.direction(contrast=path, name=name, positions=pipe["positions"], same_reply=bool(pipe["same_reply"]),
-                               max_examples=mx)
+                               max_examples=mx, per_question_mean=bool(pipe.get("per_question_mean")))
         out["direction"] = {"path": d["path"], "positions": d["positions"], "n_rows": d["n_rows"],
                             **({"skipped": d["skipped"]} if d.get("skipped") else {}),
                             **({"n_items": d["n_items"]} if d.get("n_items") else {}),
+                            **({"separation": d["separation"]} if d.get("separation") else {}),
                             "seconds": time.perf_counter() - ts, "reused": "direction" in reused,
                             **({"from": d["from"]} if d.get("from") else {}), **({"from_note": d["note"]} if d.get("note") else {})}
         ts = time.perf_counter()                                   # 2. 基準層(cohen_d が最大の層)
@@ -3140,6 +3226,14 @@ class Session:
         out["score"] = {"base_layer": sc["base_layer"], "best_layer": sc["best_layer"], "n": sc["n"],
                         "layers": [{k: r[k] for k in ("layer", "cohen_d", "cos_base")} | {"A": r["A"]["mean"], "B": r["B"]["mean"]}
                                    for r in sc["layers"]], "seconds": time.perf_counter() - ts}
+        if sel_peak:
+            from .chips_v2 import pick_select_layer
+            sep_src = d.get("separation") or out["score"]["layers"]
+            pk = pick_select_layer(sep_src, self.weights.n_main)
+            sel = int(pk["selected"])
+            out["peak_selection"] = pk
+            if pk.get("warning"):
+                self.warn(pk["warning"])
         if writes:                                                 # 3〜5. 書き込みの順位づけ → 確かめ → s=1 から組を作る
             try:
                 return self._pipeline_writes(out, name, path, cs, val, pipe, sp, mx, sls, sel, reused, t0, cand, spec_rep)
@@ -3184,7 +3278,7 @@ class Session:
                                 include_score_layers=bool(pipe["include_score_layers"]), candidate_layers=cand)
         cs_chk, val_chk = cs, val
         if spec_rep is not None:                                   # 表の数を、選ぶのに使っていない質問で測り直す
-            cs_chk, val_chk, out["holdout"] = self._pipeline_holdout(st, ds, spec_rep, a, pipe, sp, mx)
+            cs_chk, val_chk, out["holdout"] = self._pipeline_holdout(S, c["score_layers"], self.direction_set(name), spec_rep, a, pipe, sp, mx)
             p_ = Path(a["path"])
             p_.write_text(json.dumps({k: v for k, v in a.items() if k != "path"}, ensure_ascii=False, indent=1), encoding="utf-8")
         out["allocate"] = a
@@ -3217,7 +3311,7 @@ class Session:
         rep["name"] = f"{spec['name']}.holdout"
         return sel, rep
 
-    def _pipeline_holdout(self, st, ds, spec_rep: dict, a: dict, pipe: dict, sp: str, mx: int | None) -> tuple[object, object, dict]:
+    def _pipeline_holdout(self, S, score_layers, ds, spec_rep: dict, a: dict, pipe: dict, sp: str, mx: int | None) -> tuple[object, object, dict]:
         """選ぶのに使っていない質問(奇数番目)で、表の組(と倍率を上げる前の組)の数を測り直す。戻り値 (対照集合, validate, まとめ)。"""
         from .causal import prepare
         from .direction import drift, load_contrast
@@ -3226,8 +3320,7 @@ class Session:
         path = self.store.contrast_dir() / f"{spec_rep['name']}.yaml"
         write_yaml(path, spec_rep)
         cs_r, val_r = load_contrast(path)
-        S = st.primary
-        sr = prepare(self, ds, cs_r, score_layers=st.score_layers, primary=S, positions=sp,
+        sr = prepare(self, ds, cs_r, score_layers=score_layers, primary=S, positions=sp,
                      direction_layer=pipe["direction_layer"], max_examples=mx)
         ba, bb = float(sr.base["A"][S].mean()), float(sr.base["B"][S].mean())
         tgt, _ = self._pipeline_target(pipe["target"], {"A": ba, "B": bb})
@@ -3256,10 +3349,13 @@ class Session:
         """一括の rank writes の 3〜5 段(heads_pipeline から)。gne/unitwrites.py。"""
         from .causal import prepare
         from .direction import score_layers_default
-        from .unitwrites import (allocate_units, measure_writes, parse_kinds, save_writes,
-                                 screen_indirect_layers, verify_rows, verify_units)
+        from .unitwrites import (allocate_units, check_readout, measure_writes, parse_kinds,
+                                 parse_verify_bands, save_writes, screen_indirect_layers, verify_rows, verify_units)
         S = int(sel) if sel is not None else self.weights.n_main - 2      # 既定: 最後に測れる層(MTP の層は数えない)
         kinds = parse_kinds(pipe["unit_kinds"])
+        bands = parse_verify_bands(pipe.get("verify_bands"), S, int(pipe["verify_top"]))
+        ro_layers = check_readout(pipe.get("readout_layers"), self.weights.n_main)
+        persist_min = None if pipe.get("persist_min") is None else float(pipe["persist_min"])
         ds = self.direction_set(name)
         proj_mode = str(pipe.get("proj_mode") or "plain")
         b_orth_ridge = float(pipe.get("b_orth_ridge", 10.0))
@@ -3293,12 +3389,14 @@ class Session:
         b = base_layer_of(self.direction_set(name))
         Ls = sorted(set(sls or score_layers_default(self, ds, b)) | {S})
         Ls = [L for L in Ls if L <= S] or [S]
+        if ro_layers:
+            Ls = sorted(set(Ls) | set(ro_layers))
         st = prepare(self, ds, cs, score_layers=Ls, primary=S, positions=sp, direction_layer=pipe["direction_layer"],
                      max_examples=mx, proj_mode=proj_mode, b_inputs=ctx.get("b_inputs"),
                      a_means=ctx.get("a_means"), b_orth_ridge=b_orth_ridge,
                      extra_dirs=ctx.get("extra_dirs"), subspace_rank=subspace_rank,
                      subspace_scale=subspace_scale)
-        top = verify_rows(summ["rows"], int(pipe["verify_top"]), int(pipe["verify_sample"]), balanced=balanced_kinds)
+        top = verify_rows(summ["rows"], int(pipe["verify_top"]), int(pipe["verify_sample"]), balanced=balanced_kinds, bands=bands)
         if indirect_screen:
             ind = screen_indirect_layers(self, st, summ["rows"], existing_labels={r["label"] for r in top},
                                          top_layers=indirect_layers, loop_direction=self._loop_direction(pipe),
@@ -3306,11 +3404,13 @@ class Session:
             if ind["extra_rows"]:
                 top = top + ind["extra_rows"]
             out["indirect"] = {"layers": ind["layers"], "top_layers": ind["top_layers"], "n_added": len(ind["extra_rows"])}
-        ver = verify_units(self, st, top, mode=pipe["verify_mode"], progress=self.progress)
+        ver = verify_units(self, st, top, mode=pipe["verify_mode"], readout_layers=ro_layers, progress=self.progress)
         pz, pjw = save_writes(self, name, summ, arrays, ver)
         out["writes"].update(path=str(pjw), npz=str(pz))
         out["verify"] = {"mode": ver["mode"], "n": len(ver["rows"]), "spearman": ver["spearman"],
                          "balanced_kinds": balanced_kinds,
+                         **({"bands": [f"{a}-{b}:{k}" for a, b, k in bands]} if bands else {}),
+                         **({"readout_layers": ro_layers} if ro_layers else {}),
                          "kinds": {k: sum(1 for r in ver["rows"] if r["kind"] == k)
                                    for k in ("attn", "linear", "neuron", "layer_attn", "layer_mlp")},
                          "excluded": [r["label"] for r in ver["rows"] if r.get("excluded")],
@@ -3323,11 +3423,11 @@ class Session:
         a = allocate_units(self, st, ver["rows"], target=float(tgt), n_units=[int(x) for x in pipe["n_units"]],
                            s_max=float(pipe["s_max"]), name=name, direction_layer=pipe["direction_layer"],
                            remain_threshold=float(tgt), max_examples=mx, strength=str(pipe.get("strength") or "per_unit"),
-                           hard=int(pipe.get("hard") or 16), alloc_mode=alloc_mode,
+                           hard=int(pipe.get("hard") or 16), alloc_mode=alloc_mode, readout_layers=ro_layers, persist_min=persist_min,
                            unit_q_a=ctx.get("unit_q_a"), unit_qidx_a=ctx.get("qidx_a"), progress=self.progress)
         cs_chk, val_chk = cs, val
         if spec_rep is not None:                                   # 表の数を、選ぶのに使っていない質問で測り直す
-            cs_chk, val_chk, out["holdout"] = self._pipeline_holdout(st, ds, spec_rep, a, pipe, sp, mx)
+            cs_chk, val_chk, out["holdout"] = self._pipeline_holdout(S, st.score_layers, ds, spec_rep, a, pipe, sp, mx)
             p_ = Path(a["path"])
             p_.write_text(json.dumps({k: v for k, v in a.items() if k != "path"}, ensure_ascii=False, indent=1), encoding="utf-8")
         out["allocate"] = a
@@ -4368,7 +4468,7 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
                         via_f16: bool = False, imatrix: str | None = None, llama_quantize: str | None = None,
                         verify: bool = False, contrast: str | Path | None = None, strip_meta: bool = False,
                         into: str | Path | None = None, lora_f16: bool = False, name: str | None = None,
-                        dry_run: bool = False) -> dict:
+                        dry_run: bool = False, orthonormalize: bool = False) -> dict:
         """CHANGE-06 E: proj のユニット(と gain)を LoRA(既定)か、残差に書き込む重み行列だけ量子化し直した GGUF に書き出す
         (gne gain と同じ経路)。鍵つきの書き込み(keyed、CHANGE-07)だけのレシピと、proj・keyed(・gain)を混ぜたレシピも受ける。
         requant を省くと q8_0、keyed を含むなら auto(テンソルごと: 元が Q8_0 なら Q8_0 のまま、それ以外は F16。Q8_0 のままでは
@@ -4417,7 +4517,7 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
             kb = self._keyed_bundle(recipe) if recipe.keyed_units else None
             d = bake_proj_split(self.weights, recipe, out, self.direction_set, requant=rq, warn=self.warn,
                                 extra=kb["tensors"] if kb else None, extra_meta={"keyed": kb["meta"]} if kb else None,
-                                correction=self.proj_correction_for(recipe))
+                                correction=self.proj_correction_for(recipe), orthonormalize=orthonormalize)
             d.update(kind="bake", requant=rq, recipe=recipe.to_dict(), proj_correction=self.proj_correction_label(recipe))
             if kb is not None:
                 d.update(keyed_layers=kb["layers"], keyed_rank=kb["rank"])
@@ -4426,7 +4526,7 @@ round_01.scores.txt に「番号 P C」を 1 行ずつ書く(例: 17 3 4)。全�
         else:
             d = self.gain(recipe, out, bake=bake, requant="q8_0" if via_f16 else requant, via_f16=via_f16,
                           imatrix=imatrix, llama_quantize=llama_quantize, strip_meta=strip_meta, into=into, lora_f16=lora_f16,
-                          name=name)
+                          name=name, orthonormalize=orthonormalize)
         if verify:
             if not bake:
                 raise GneError("BAD_ARGS", "--verify は --bake と一緒に使います(焼き込み版と LoRA 版を比べる)")
