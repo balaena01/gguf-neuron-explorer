@@ -29,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .rank import b_orth_row as b_orth_row, build_subspace_dirs as build_subspace_dirs
 from .steer import GneError, Recipe, Unit
 
 DirSource = Callable[[str], object]          # 方向の名前 → DirectionSet
@@ -62,6 +63,7 @@ class ProjHead:
 
 WHOLE = ("attn", "ffn")                          # 層の書き込み全体の射影(v0.8.1)
 TENSOR_KIND = {"head": "head", "attn": "head", "neuron": "neuron", "ffn": "neuron"}   # 書き込む行列(ヘッドと同じ / ニューロンと同じ)
+PROJ_MODES = ("plain", "b_orth")                 # plain = 従来の無条件射影 / b_orth = B 側入力に直交抑制する閉形式 Ridge 射影
 
 
 def proj_heads(recipe: Recipe) -> list[ProjHead]:
@@ -213,15 +215,30 @@ class ProjBuilder:
     """r̂ᵀW(層・方向ごと)と残差に書き込む重み行列 W(層ごと、少数だけ)を覚えておき、LoRA の行列を何度も作る(因果・配分のループ用)。"""
 
     def __init__(self, weights, directions: DirSource | dict, *, direction_layer: str = "own", keep_w: int = 2,
-                 correction: bool = True):
+                 correction: bool = True, proj_mode: str = "plain",
+                 b_inputs: dict[tuple[int, str], np.ndarray] | None = None,
+                 a_means: dict[tuple[int, str], np.ndarray] | None = None,
+                 b_orth_ridge: float = 10.0,
+                 extra_dirs: dict[int, np.ndarray] | None = None,
+                 subspace_rank: int = 1, subspace_scale: float = 0.7):
+        if proj_mode not in PROJ_MODES:
+            raise GneError("BAD_ARGS", f"proj_mode は {' / '.join(PROJ_MODES)} です({proj_mode!r})")
         self.weights = weights
         self.ds_of = directions if callable(directions) else directions.__getitem__
         self.direction_layer = direction_layer
         # v0.9.0: 出力のあとに正規化がある層では、書き込みから v̂ = normalize(γ⊙r̂) を引く(残差の r̂ の成分が s=1 でちょうど 0)。
         # False なら v0.8.x までと同じ r̂(レシピの proj_correction: none・--no-proj-correction)。正規化の無い層はどちらも同じ
         self.correction = bool(correction)
+        self.proj_mode = proj_mode
+        self.b_inputs = b_inputs or {}
+        self.a_means = a_means or {}
+        self.b_orth_ridge = float(b_orth_ridge)
+        self.extra_dirs = extra_dirs or {}
+        self.subspace_rank = max(1, int(subspace_rank))
+        self.subspace_scale = float(subspace_scale)
         self._rw: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
         self._w: dict[tuple[int, str], np.ndarray] = {}
+        self._b_orth_cache: dict[tuple, np.ndarray] = {}
         self.keep_w = keep_w
 
     def W(self, L: int, kind: str = "head") -> np.ndarray:
@@ -274,11 +291,48 @@ class ProjBuilder:
         r, rw = self._rw[key]
         return r, rw, src
 
+    def _apply_b_orth(self, L: int, kind: str, row: np.ndarray, lo: int, hi: int, cache_key: tuple | None = None) -> np.ndarray:
+        """proj_mode == 'b_orth' のとき、ブロック [lo:hi) に B 側抑制フィルタを掛ける(結果をキャッシュ)。"""
+        if self.proj_mode != "b_orth" or (hi - lo) <= 1:
+            return row
+        if cache_key is not None and cache_key in self._b_orth_cache:
+            return self._b_orth_cache[cache_key]
+        Xb = self.b_inputs.get((L, kind))
+        if Xb is None or Xb.size == 0:
+            return row
+        mu_a = self.a_means.get((L, kind))
+        res = b_orth_row(row, Xb[:, lo:hi], ridge=self.b_orth_ridge,
+                         mu_a=mu_a[lo:hi] if mu_a is not None else None)
+        if cache_key is not None:
+            self._b_orth_cache[cache_key] = res
+        return res
+
+    def _extra_v_rw(self, L_exec: int, L_stored: int, kind: str, src: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        """subspace_rank > 1 のとき、追加の直交方向 r_2..r_k に対する (v_j, v_jᵀW) の並び。"""
+        if self.subspace_rank <= 1 or not self.extra_dirs:
+            return []
+        ed = self.extra_dirs.get(src)
+        if ed is None or ed.size == 0:
+            return []
+        from .postnorm import corrected_dir, writer_side
+        k_use = min(ed.shape[0], self.subspace_rank - 1)
+        W = self.W(L_stored, kind)
+        side = writer_side(kind)
+        out = []
+        for j in range(k_use):
+            vj = corrected_dir(self.weights, L_exec, ed[j], side, correction=self.correction)
+            key = ("sub", L_stored, kind, src, j)
+            if key not in self._rw:
+                self._rw[key] = (vj, (vj.astype(np.float64) @ W).astype(np.float32))
+            out.append(self._rw[key])
+        return out
+
     def _build(self, heads: list[ProjHead], warn: Callable[[str], None] | None = None) -> dict[tuple[int, str], tuple[np.ndarray, np.ndarray]]:
         """(層, 種類) → (A (r, n_in), B (n_embd, r))。同じ層・同じ種類・同じ方向は 1 本に畳む。
         同じ層を 2 回実行する arch で 2 回の重みが共有されているとき(loop.py)は、重みを持つ層ごとにまとめる(鍵は保存されている
         層の番号)。同じヘッド(ニューロン)に 1 回目と 2 回目の両方のユニットがあれば、2 つの射影を続けて掛けたもの
-        W' = (I − s₂ r₂ r₂ᵀ)(I − s₁ r₁ r₁ᵀ) W にする(足し合わせると、2 本の向きが重なる分を 2 回引いてしまう)。"""
+        W' = (I − s₂ r₂ r₂ᵀ)(I − s₁ r₁ r₁ᵀ) W にする(足し合わせると、2 本の向きが重なる分を 2 回引いてしまう)。
+        proj_mode='b_orth' では B 側入力に直交抑制した行ベクトルを使い、subspace_rank > 1 では追加の直交方向も同時に畳む。"""
         plan = getattr(self.weights, "loop", None)
         shared = plan is not None and not getattr(self.weights, "per_visit_names", False)
         by_layer: dict[tuple[int, str], list[ProjHead]] = defaultdict(list)
@@ -286,14 +340,15 @@ class ProjBuilder:
             by_layer[(plan.stored(p.layer) if shared else p.layer, TENSOR_KIND.get(p.kind, p.kind))].append(p)
         out = {}
         for (L, kind), ps in sorted(by_layer.items()):
-            groups: dict[tuple[str, int], list] = {}
-            done: list[tuple[int, tuple[str, int], int, int]] = []    # 先に掛けた (層, 群, 列の範囲)
+            groups: dict[tuple, list] = {}
+            done: list[tuple[int, tuple, int, int]] = []    # 先に掛けた (層, 群, 列の範囲)
             for p in sorted(ps, key=lambda q: q.layer):
                 r, rw, src = self.r_rw(p.layer, p.direction, kind)
                 gk = (p.direction, src)
                 g = groups.setdefault(gk, [r, np.zeros_like(rw)])
                 _, lo, hi = self.block(L, p.head, p.kind if p.kind in WHOLE else kind)
-                row = np.float32(p.s) * rw[lo:hi]
+                base_blk = self._apply_b_orth(L, kind, rw[lo:hi], lo, hi, cache_key=(L, kind, lo, hi, gk))
+                row = np.float32(p.s) * base_blk
                 seen = set()
                 for L0, gk0, lo0, hi0 in done if shared else ():
                     # 別の回のユニットの後に掛ける(列が重なる群ごとに 1 回): r ᵀ(W + ΔW) = rᵀW − Σ (r·r_g) a_g
@@ -303,9 +358,16 @@ class ProjBuilder:
                         row = row - np.float32(p.s) * np.float32(r @ r_g) * a_g[lo:hi]
                 g[1][lo:hi] += row
                 done.append((p.layer, gk, lo, hi))
+                # 追加の直交方向(subspace_rank > 1): 反転しすぎを防ぐため s は min(s, 1.5) * subspace_scale に抑える
+                for j, (vj, rwj) in enumerate(self._extra_v_rw(p.layer, L, kind, src)):
+                    sgk = (p.direction, src, "sub", j)
+                    sg = groups.setdefault(sgk, [vj, np.zeros_like(rwj)])
+                    s_eff = float(np.sign(p.s) * min(abs(p.s), 1.5) * self.subspace_scale)
+                    sub_blk = self._apply_b_orth(L, kind, rwj[lo:hi], lo, hi, cache_key=(L, kind, lo, hi, sgk))
+                    sg[1][lo:hi] += np.float32(s_eff) * sub_blk
             A = np.stack([g[1] for g in groups.values()]).astype(np.float32)
             B = np.stack([-g[0] for g in groups.values()], axis=1).astype(np.float32)
-            if len(groups) > 1 and warn is not None:
+            if len(groups) > 1 and warn is not None and self.subspace_rank <= 1:
                 warn(f"L{L}{'(ニューロン)' if kind == 'neuron' else ''}: 方向が {len(groups)} 種類混ざっているので、"
                      f"LoRA の階数が {len(groups)} になります(同じ方向なら階数 1 に畳めます)")
             out[(L, kind)] = (A, B)
@@ -375,14 +437,16 @@ def proj_cache_key(heads: list[ProjHead], builder: ProjBuilder) -> str:
 
 
 def export_proj_lora(weights, recipe: Recipe, path: str | Path, directions: DirSource, *,
-                     warn: Callable[[str], None] | None = None, correction: bool = True) -> dict:
+                     warn: Callable[[str], None] | None = None, correction: bool = True,
+                     builder: ProjBuilder | None = None) -> dict:
     """レシピの proj のユニットだけを LoRA アダプタ GGUF に書く(実行時に当てる LoRA と headproj export)。
-    correction: 出力のあとに正規化がある層を補正するか(v0.9.0。GGUF の gne.proj_correction に記録する)。"""
+    correction: 出力のあとに正規化がある層を補正するか(v0.9.0。GGUF の gne.proj_correction に記録する)。
+    builder を渡したときは、その ProjBuilder(b_orth や subspace_rank を含む)をそのまま使う。"""
     from .ablate import write_lora_tensors
     heads = proj_heads(recipe)
     if not heads:
         raise GneError("BAD_RECIPE", "proj のユニットがありません(例 --unit 33:H16:s6@NAME)")
-    b = ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction)
+    b = builder if builder is not None else ProjBuilder(weights, directions, direction_layer=recipe.direction_layer, correction=correction)
     tens = b.tensors(heads, warn)
     m = weights.meta
     rep = write_lora_tensors(weights, tens, path, name=f"{m.name} headproj" + (f" {recipe.name}" if recipe.name else ""),
@@ -413,6 +477,21 @@ def layer_summary(weights, heads: list[ProjHead], tens: dict[str, tuple[np.ndarr
                         "directions": sorted({p.direction for p in ps}), "folded": rank == 1,
                         **({"whole": [[p.s, p.direction] for p in ps if p.kind == "ffn"]} if any(p.kind == "ffn" for p in ps) else {})}
     return {"proj_layers": out, **({"proj_neuron_layers": outn} if outn else {})}
+
+
+def load_lora_tensors(path: str | Path, scale: float = 1.0) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """既存の LoRA GGUF (.lora.gguf) から {テンソル名: (A, scale * B)} を読み込む(CHiPS v2 の焼き込み・書き出し用)。"""
+    from gguf import GGUFReader
+    r = GGUFReader(str(path))
+    raw_a: dict[str, np.ndarray] = {}
+    raw_b: dict[str, np.ndarray] = {}
+    for t in r.tensors:
+        if t.name.endswith(".lora_a"):
+            raw_a[t.name[:-7]] = np.array(t.data, dtype=np.float32, copy=True)
+        elif t.name.endswith(".lora_b"):
+            raw_b[t.name[:-7]] = np.array(t.data, dtype=np.float32, copy=True)
+    sc = np.float32(scale)
+    return {k: (raw_a[k], raw_b[k] * sc) for k in sorted(raw_a) if k in raw_b}
 
 
 def merge_tensors(*parts: dict[str, tuple[np.ndarray, np.ndarray]]) -> dict[str, tuple[np.ndarray, np.ndarray]]:

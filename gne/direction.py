@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from .rank import distinct4
+from .rank import distinct4, drift as drift
 from .reverse import ContrastSet
 from .controls import control_vectors
 from .controls import null_pct as ctrl_null_pct
@@ -1004,19 +1004,6 @@ class Scorer:
             e.set_cvec(ctx, None)
             e.set_lora(ctx, None)
         return out
-
-
-def drift(base_resid: list[np.ndarray], new_resid: list[np.ndarray], r: np.ndarray) -> tuple[float, float]:
-    """介入前後の残差の差 Δ の、r̂ に沿った成分と直交成分の大きさ ÷ 介入前の残差の大きさ(位置ごと、全例の平均)。"""
-    par, orth = [], []
-    for x0, x1 in zip(base_resid, new_resid, strict=True):
-        d = x1 - x0
-        p = d @ r
-        o = np.linalg.norm(d - np.outer(p, r), axis=1)
-        nrm = np.maximum(np.linalg.norm(x0, axis=1), 1e-12)
-        par += list(np.abs(p) / nrm)
-        orth += list(o / nrm)
-    return (float(np.mean(par)) if par else 0.0, float(np.mean(orth)) if orth else 0.0)
 
 
 def _stats(v: np.ndarray) -> dict:

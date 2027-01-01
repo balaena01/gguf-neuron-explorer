@@ -423,7 +423,8 @@ class Session:
                dose_unit: str | None = None, scale: float = 1.0, name: str | None = None,
                when: str | None = None, ablate: str | dict | None = None, default_direction: str | None = None,
                direction_layer: str | None = None, default_key: str | None = None,
-               proj_correction: str | None = None) -> Recipe:
+               proj_correction: str | None = None, proj_lora: str | None = None,
+               proj_lora_scale: float | None = None) -> Recipe:
         """ablate は方向の射影消去(§6.17)。"NAME[@層][:倍率]" か {direction, scale, layers, from_layer}。
         ablate だけ(ユニットなし)のレシピも作れる。default_key は #KEY を省いた keyed のユニットの鍵(CHANGE-07)。
         keyed のユニットは方向と鍵があるか・層が鍵にあるか・長さ・書ける層か(MTP・最終層は断る)をここで確かめる。"""
@@ -458,6 +459,10 @@ class Session:
             r.proj_correction = proj_correction
         elif units and not path:                               # その場で作るレシピは、いまの当て方を記録する(記録の無い扱いにしない)
             r.proj_correction = self.proj_correction_label(None)
+        if proj_lora:
+            r.proj_lora = str(proj_lora)
+        if proj_lora_scale is not None:
+            r.proj_lora_scale = float(proj_lora_scale)
         r.validate()
         if self.weights.inkling is not None:                   # Inkling 2: 射影の部品だけ(inkling_pipeline.py)
             self._check_inkling_recipe(r)
@@ -803,7 +808,10 @@ class Session:
                 self._warn_once(fc)
         if recipe.ablate is not None and recipe.ablate.scale != 0:
             out.append((str(self.ablation_lora(recipe.ablate, correction=self.proj_correction_for(recipe))), float(recipe.ablate.scale)))
-        if recipe.proj_units and any(u.k for u in recipe.proj_units):     # CHANGE-06: ヘッドの方向成分の射影
+        if recipe.proj_lora and Path(recipe.proj_lora).is_file():
+            if float(recipe.proj_lora_scale) != 0.0:
+                out.append((str(recipe.proj_lora), float(recipe.proj_lora_scale)))
+        elif recipe.proj_units and any(u.k for u in recipe.proj_units):     # CHANGE-06: ヘッドの方向成分の射影
             out.append((str(self.proj_lora(recipe)), 1.0))
         if recipe.keyed_units and any(u.k for u in recipe.keyed_units):   # CHANGE-07: 鍵つきの書き込み
             kpath, ref = self.keyed_lora(recipe)
@@ -1163,7 +1171,15 @@ class Session:
                            "--bake でスケールパッチを当てた GGUF にしてください(CHANGE-05 §D)")
         rep: dict = {"path": None, "bytes": 0}
         ptens, extra_meta, summary, extra_kv, kb = {}, None, {}, {}, None
-        if recipe.proj_units:                            # CHANGE-06: ヘッドの方向成分の射影も同じ LoRA / 焼き込みに入れる
+        if recipe.proj_lora and Path(recipe.proj_lora).is_file():
+            from .headproj import load_lora_tensors
+            ptens = load_lora_tensors(recipe.proj_lora, float(recipe.proj_lora_scale))
+            extra_meta = {"proj_lora": str(recipe.proj_lora), "proj_lora_scale": float(recipe.proj_lora_scale),
+                          "proj_correction": self.proj_correction_label(recipe)}
+            if bake and requant == "patch":
+                raise GneError("UNSUPPORTED_QUANT", "方向成分の射影はスケールパッチでは書けません(列方向で、単純な倍率ではない)",
+                               "--requant q8_0 / f16、または gne headproj export --bake --via-f16")
+        elif recipe.proj_units:                            # CHANGE-06: ヘッドの方向成分の射影も同じ LoRA / 焼き込みに入れる
             from .headproj import ProjBuilder, layer_summary, proj_heads, proj_meta
             heads = proj_heads(recipe)
             b = ProjBuilder(W, self.direction_set, direction_layer=recipe.direction_layer, correction=self.proj_correction_for(recipe))
@@ -1856,7 +1872,8 @@ class Session:
                     ablate: str | dict | None = None, when: str | None = None, sampling: dict | None = None,
                     default_direction: str | None = None, direction_layer: str | None = None,
                     default_key: str | None = None, loop_edits: str | None = None,
-                    proj_correction: str | None = None) -> dict:
+                    proj_correction: str | None = None, proj_lora: str | None = None,
+                    proj_lora_scale: float | None = None) -> dict:
         """sampling はこのレシピを試すときのサンプリング(seed は持たない)。default_direction・direction_layer・default_key は
         @方向・#鍵を省いた proj・keyed のユニットの既定(CHANGE-06・07)。"""
         from .steer import sampling_values
@@ -1865,7 +1882,8 @@ class Session:
         r = units if isinstance(units, Recipe) else self.recipe(units=list(units), dose_unit=dose_unit, name=name,
                                                                ablate=ablate, when=when, default_direction=default_direction,
                                                                direction_layer=direction_layer, default_key=default_key,
-                                                               proj_correction=proj_correction)
+                                                               proj_correction=proj_correction, proj_lora=proj_lora,
+                                                               proj_lora_scale=proj_lora_scale)
         if sampling:
             r.sampling = sampling_values(sampling, seed=False)
         if loop_edits is not None:                 # 同じ層を 2 回実行するモデルの当て方(shared / per_visit)
@@ -2789,7 +2807,15 @@ class Session:
     # 指定で足す)。rank 以外は writes のときだけ使う設定(causal の結果の settings には rank だけを載せる)
     PIPELINE_WRITES = {"rank": "writes", "unit_kinds": "heads", "verify_top": 64, "verify_sample": 16, "verify_mode": "proj",
                        "n_units": [24, 12, 6], "check_replies": None, "check_tokens": 512, "loop_direction": None,
-                       "holdout": False, "strength": "per_unit"}
+                       "holdout": False, "strength": "per_unit",
+                       "chips_v2": False, "proj_mode": "plain", "b_orth_ridge": 10.0,
+                       "subspace_rank": 1, "subspace_scale": 0.7, "protect_think": False,
+                       "score_mode": "raw", "balanced_kinds": False, "indirect_screen": False,
+                       "indirect_layers": 3, "alloc_mode": "static", "post_norm_writes": False}
+    # --chips-v2 で有効になる学習なし改善プリセット(個別指定したキーはそちらを優先、旧手法は既定で維持)
+    CHIPS_V2_PRESET = {"proj_mode": "b_orth", "subspace_rank": 2, "protect_think": True,
+                       "score_mode": "sn", "balanced_kinds": True, "indirect_screen": True,
+                       "alloc_mode": "omp", "post_norm_writes": True, "unit_kinds": "heads,layer_mlp"}
     CAUSAL_ONLY = ("n_heads", "top_layers", "always_layers", "include_score_layers")   # rank causal だけで使う設定(hard は両方で使う)
 
     def _loop_pipeline_defaults(self, pipe: dict) -> dict | None:
@@ -2843,8 +2869,9 @@ class Session:
 
     def _rank_fallback(self, pipe: dict, rank_given: bool) -> str | None:
         """rank を指定していない(既定の writes)のに、書き込みの順位づけに未対応のモデル(残差が複数本の流れ = hyper-connections)なら、
-        pipe の rank を causal にして理由を返す(モデルは読み込まず、GGUF のメタデータで決める)。指定したときは何もしない。"""
-        if pipe.get("rank") != "writes" or rank_given:
+        pipe の rank を causal にして理由を返す(モデルは読み込まず、GGUF のメタデータで決める)。指定したときや
+        post_norm_writes=True(補正あり)のときは何もしない。"""
+        if pipe.get("rank") != "writes" or rank_given or pipe.get("post_norm_writes"):
             return None
         why = writes_block_reason(self.weights, self.meta.arch)
         if why:
@@ -2875,7 +2902,7 @@ class Session:
             lp = self.weights.loop
             if lp is None:
                 raise GneError("BAD_ARGS", "score_layers の loop は、同じ層を 2 回実行するモデルだけで使えます")
-            return [lp.lo2 - 1, lp.hi2 - 1, lp.n_layer - 2]
+            return sorted({L for L in (lp.lo2 - 1, lp.hi2 - 1, lp.n_layer - 2) if 0 <= L <= lp.n_layer - 2})
         if isinstance(spec, str):
             from .cli import parse_layers
             Ls = parse_layers(spec)
@@ -2918,6 +2945,10 @@ class Session:
         given = {**{k: v for k, v in spec_pipe.items() if v is not None}, **{k: v for k, v in over.items() if v is not None}}
         pipe = {**self.PIPELINE_DEFAULTS, **self.PIPELINE_WRITES, **spec_pipe,
                 **{k: v for k, v in over.items() if v is not None}}
+        if pipe.get("chips_v2"):
+            for k, v in self.CHIPS_V2_PRESET.items():
+                if k not in given:
+                    pipe[k] = v
         unknown = sorted(set(pipe) - set(self.PIPELINE_DEFAULTS) - set(self.PIPELINE_WRITES) - {"name"})
         if unknown:
             raise GneError("BAD_ARGS", f"pipeline に {', '.join(unknown)} は使えません"
@@ -2977,12 +3008,23 @@ class Session:
     def _pipeline_precheck(self, pipe: dict) -> None:
         """一括の設定のうち、モデルを読み込まずに確かめられる書き方(部品の種類・確かめ方・強さの決め方・目標)。"""
         if pipe["rank"] == "writes":
-            from .unitwrites import STRENGTHS, parse_kinds
+            from .headproj import PROJ_MODES
+            from .unitwrites import ALLOC_MODES, SCORE_MODES, STRENGTHS, parse_kinds
             parse_kinds(pipe["unit_kinds"])
             if pipe["verify_mode"] not in ("proj", "ablate"):
                 raise GneError("BAD_ARGS", "verify_mode は proj(s=1 で射影)か ablate(出力を 0)です")
             if (pipe.get("strength") or "per_unit") not in STRENGTHS:
                 raise GneError("BAD_ARGS", f"strength は {' / '.join(STRENGTHS)} です({pipe.get('strength')!r})")
+            if (pipe.get("proj_mode") or "plain") not in PROJ_MODES:
+                raise GneError("BAD_ARGS", f"proj_mode は {' / '.join(PROJ_MODES)} です({pipe.get('proj_mode')!r})")
+            if float(pipe.get("b_orth_ridge", 10.0)) < 0.0:
+                raise GneError("BAD_ARGS", f"b_orth_ridge は 0 以上です({pipe.get('b_orth_ridge')!r})")
+            if int(pipe.get("subspace_rank", 1)) < 1:
+                raise GneError("BAD_ARGS", f"subspace_rank は 1 以上です({pipe.get('subspace_rank')!r})")
+            if (pipe.get("score_mode") or "raw") not in SCORE_MODES:
+                raise GneError("BAD_ARGS", f"score_mode は {' / '.join(SCORE_MODES)} です({pipe.get('score_mode')!r})")
+            if (pipe.get("alloc_mode") or "static") not in ALLOC_MODES:
+                raise GneError("BAD_ARGS", f"alloc_mode は {' / '.join(ALLOC_MODES)} です({pipe.get('alloc_mode')!r})")
         self._pipeline_target(pipe["target"], {"A": 0.0, "B": 0.0})
 
     def _template_switch(self) -> bool:
@@ -3191,9 +3233,12 @@ class Session:
         tgt, _ = self._pipeline_target(pipe["target"], {"A": ba, "B": bb})
         gap = abs(ba - bb) or 1.0
         for row in [r for r in a["table"] if not r.get("skipped")] + ([a["s1"]] if a.get("s1") else []):
-            heads = proj_heads(Recipe.load(row["recipe"]))
-            with sr.tmp.use(sr.builder.tensors(heads)) as lora:
-                got = sr.measure(lora)
+            if row.get("lora") and Path(str(row["lora"])).is_file():
+                got = sr.measure([(str(row["lora"]), 1.0)])
+            else:
+                heads = proj_heads(Recipe.load(row["recipe"]))
+                with sr.tmp.use(sr.builder.tensors(heads)) as lora:
+                    got = sr.measure(lora)
             va = got["A"][S]
             bd = float(got["B"][S].mean()) - bb
             row["holdout"] = {"a_mean": float(va.mean()), "remain": int((va > tgt).sum()), "b_side_delta": bd,
@@ -3211,16 +3256,34 @@ class Session:
         """一括の rank writes の 3〜5 段(heads_pipeline から)。gne/unitwrites.py。"""
         from .causal import prepare
         from .direction import score_layers_default
-        from .unitwrites import allocate_units, measure_writes, parse_kinds, save_writes, verify_rows, verify_units
+        from .unitwrites import (allocate_units, measure_writes, parse_kinds, save_writes,
+                                 screen_indirect_layers, verify_rows, verify_units)
         S = int(sel) if sel is not None else self.weights.n_main - 2      # 既定: 最後に測れる層(MTP の層は数えない)
         kinds = parse_kinds(pipe["unit_kinds"])
         ds = self.direction_set(name)
+        proj_mode = str(pipe.get("proj_mode") or "plain")
+        b_orth_ridge = float(pipe.get("b_orth_ridge", 10.0))
+        subspace_rank = int(pipe.get("subspace_rank", 1))
+        subspace_scale = float(pipe.get("subspace_scale", 0.7))
+        protect_think = bool(pipe.get("protect_think", False))
+        score_mode = str(pipe.get("score_mode") or "raw")
+        balanced_kinds = bool(pipe.get("balanced_kinds", False))
+        indirect_screen = bool(pipe.get("indirect_screen", False))
+        indirect_layers = int(pipe.get("indirect_layers", 3))
+        alloc_mode = str(pipe.get("alloc_mode") or "static")
+        post_norm_writes = bool(pipe.get("post_norm_writes", False))
+        ctx: dict = {}
         ts = time.perf_counter()                                   # 3. 書き込みの順位づけ(質問は全部)
         summ, arrays = measure_writes(self, ds, cs, select_layer=S, positions=sp, kinds=kinds,
                                       direction_layer=pipe["direction_layer"], candidate_layers=candidate_layers,
-                                      loop_direction=self._loop_direction(pipe), progress=self.progress)
+                                      loop_direction=self._loop_direction(pipe),
+                                      score_mode=score_mode, post_norm_writes=post_norm_writes,
+                                      protect_think=protect_think, subspace_rank=subspace_rank,
+                                      out_ctx=ctx, progress=self.progress)
         out["writes"] = {k: summ[k] for k in ("select_layer", "kinds", "n", "skipped_long", "gap", "base", "n_units",
-                                               "totals", "totals_share", "check", "zero_layers", "zero_note")}
+                                               "totals", "totals_share", "check", "zero_layers", "zero_note",
+                                               "score_mode", "post_norm_writes", "protect_think", "n_think_protect",
+                                               "subspace_rank") if k in summ}
         out["writes"]["layer_scores"] = summ["layer_scores"][:12]          # 層ごとの直接の書き込みの上位(層全体の部品の選び方の目安)
         if summ.get("hc"):                                         # 残差が複数本の流れ: 流れごとの倍率の読み方の確かめ
             out["writes"]["hc"] = summ["hc"]
@@ -3231,12 +3294,23 @@ class Session:
         Ls = sorted(set(sls or score_layers_default(self, ds, b)) | {S})
         Ls = [L for L in Ls if L <= S] or [S]
         st = prepare(self, ds, cs, score_layers=Ls, primary=S, positions=sp, direction_layer=pipe["direction_layer"],
-                     max_examples=mx)
-        top = verify_rows(summ["rows"], int(pipe["verify_top"]), int(pipe["verify_sample"]))
+                     max_examples=mx, proj_mode=proj_mode, b_inputs=ctx.get("b_inputs"),
+                     a_means=ctx.get("a_means"), b_orth_ridge=b_orth_ridge,
+                     extra_dirs=ctx.get("extra_dirs"), subspace_rank=subspace_rank,
+                     subspace_scale=subspace_scale)
+        top = verify_rows(summ["rows"], int(pipe["verify_top"]), int(pipe["verify_sample"]), balanced=balanced_kinds)
+        if indirect_screen:
+            ind = screen_indirect_layers(self, st, summ["rows"], existing_labels={r["label"] for r in top},
+                                         top_layers=indirect_layers, loop_direction=self._loop_direction(pipe),
+                                         progress=self.progress)
+            if ind["extra_rows"]:
+                top = top + ind["extra_rows"]
+            out["indirect"] = {"layers": ind["layers"], "top_layers": ind["top_layers"], "n_added": len(ind["extra_rows"])}
         ver = verify_units(self, st, top, mode=pipe["verify_mode"], progress=self.progress)
         pz, pjw = save_writes(self, name, summ, arrays, ver)
         out["writes"].update(path=str(pjw), npz=str(pz))
         out["verify"] = {"mode": ver["mode"], "n": len(ver["rows"]), "spearman": ver["spearman"],
+                         "balanced_kinds": balanced_kinds,
                          "kinds": {k: sum(1 for r in ver["rows"] if r["kind"] == k)
                                    for k in ("attn", "linear", "neuron", "layer_attn", "layer_mlp")},
                          "excluded": [r["label"] for r in ver["rows"] if r.get("excluded")],
@@ -3249,7 +3323,8 @@ class Session:
         a = allocate_units(self, st, ver["rows"], target=float(tgt), n_units=[int(x) for x in pipe["n_units"]],
                            s_max=float(pipe["s_max"]), name=name, direction_layer=pipe["direction_layer"],
                            remain_threshold=float(tgt), max_examples=mx, strength=str(pipe.get("strength") or "per_unit"),
-                           hard=int(pipe.get("hard") or 16), progress=self.progress)
+                           hard=int(pipe.get("hard") or 16), alloc_mode=alloc_mode,
+                           unit_q_a=ctx.get("unit_q_a"), unit_qidx_a=ctx.get("qidx_a"), progress=self.progress)
         cs_chk, val_chk = cs, val
         if spec_rep is not None:                                   # 表の数を、選ぶのに使っていない質問で測り直す
             cs_chk, val_chk, out["holdout"] = self._pipeline_holdout(st, ds, spec_rep, a, pipe, sp, mx)
@@ -3261,6 +3336,7 @@ class Session:
         rec = next((r for r in a["table"] if r.get("recommended")), None)
         # reached: 目標に届いた組 / best_effect: どれも届かないので、組の効き(A 側の下がり − |B 側の変化|)がいちばん大きい組
         out["recommended"] = None if rec is None else {"n_heads": rec["n_heads"], "units": rec["units"], "recipe": rec["recipe"],
+                                                       **({"lora": rec["lora"]} if rec.get("lora") else {}),
                                                        "reached": bool(rec["reached"]), "by": a.get("recommended_by")}
         if a.get("no_recommend"):
             out["no_recommend"] = a["no_recommend"]
@@ -3269,7 +3345,8 @@ class Session:
         ok_rows = [r for r in a["table"] if not r.get("skipped")]
         chk = rec or (min(ok_rows, key=lambda r: (r["remain"], r["b_drift_orth"])) if ok_rows else None)
         if n_check > 0 and chk is not None:                        # 5. 応答での確かめ(書き終えた応答の validate.match の一致数)
-            out["check"] = self.reply_check(cs_chk, val_chk, chk["recipe"], n=n_check, max_tokens=int(pipe["check_tokens"]))
+            out["check"] = self.reply_check(cs_chk, val_chk, chk["recipe"], n=n_check, max_tokens=int(pipe["check_tokens"]),
+                                            lora_override=chk.get("lora"))
             out["check"].update(n_heads=chk["n_heads"], recommended=rec is not None)
             if rec is not None and out["check"].get("break_warning"):
                 self._recommend_without_broken(out, a, rec, cs_chk, val_chk, n_check, int(pipe["check_tokens"]))
@@ -3298,7 +3375,7 @@ class Session:
             row = next((r for r in rest if n_ is not None and r.get("n_heads") == n_ and not r.get("skipped")), None)
             if row is None:
                 break
-            ck = self.reply_check(cs, val, row["recipe"], n=n, max_tokens=max_tokens)
+            ck = self.reply_check(cs, val, row["recipe"], n=n, max_tokens=max_tokens, lora_override=row.get("lora"))
             ck.update(n_heads=row["n_heads"], recommended=True)
             tried.append({"n_heads": row["n_heads"], "break_warning": ck.get("break_warning")})
             chk = ck
@@ -3317,6 +3394,7 @@ class Session:
                 "reason": "推す組を当てると応答が壊れる(繰り返し・空が増える)", "next": ["rank causal", "unit_kinds", "refine"]}
         else:
             out["recommended"] = {"n_heads": new["n_heads"], "units": new["units"], "recipe": new["recipe"],
+                                  **({"lora": new["lora"]} if new.get("lora") else {}),
                                   "reached": bool(new["reached"]), "by": by, "after_replies_break": [t_["n_heads"] for t_ in tried[:-1]]}
         p_ = Path(a["path"])
         p_.write_text(json.dumps({k: v for k, v in a.items() if k != "path"}, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -3349,7 +3427,7 @@ class Session:
         self._warn_once(f"組のヘッド・層全体(attn)の射影のうち、層 {', '.join(map(str, sorted(sure | unsure)[:8]))} は{out['postnorm']['note']}")
 
     def reply_check(self, cs, val, recipe: str | Path | Recipe | None, *, n: int = 16, max_tokens: int = 512,
-                    prompts: dict | None = None) -> dict:
+                    prompts: dict | None = None, lora_override: str | Path | None = None) -> dict:
         """組を当てたときと無介入で、対照集合の両側の質問(validate.prompts があれば A 側はそれ。prompts={"A": [...], "B": [...]}
         で差し替え)に greedy で応答を書かせ、書き終えた応答のうち validate.match に一致した数・空・繰り返し・上限で切れた数を並べる。
         側の作り方(system・レシピ)はそのまま当てる。射影の値が目標に届いても応答が変わらないことがあるので、その確かめに使う。"""
@@ -3382,7 +3460,8 @@ class Session:
                "rows": {}}
         for key, rr in (("none", None), ("recipe", r)):
             vecs = self.vectors(rr)[0] if rr is not None and rr.add_units else None
-            lora = self.lora_for(rr) if rr is not None else None
+            lora = ([(str(lora_override), 1.0)] if rr is not None and lora_override and Path(str(lora_override)).is_file()
+                    else (self.lora_for(rr) if rr is not None else None))
             row = {}
             for side in "AB":
                 outs = _generate(self, [(m, gen_tokens) for m in conv[side]], *combine(ivs[side], vecs, lora), "all", lambda k: None)
@@ -3423,7 +3502,10 @@ class Session:
                      kinds="all", positions: str = "last", subset: str = "all", max_examples: int | None = None,
                      verify_top: int = 64, verify_sample: int = 16, verify_mode: str = "proj", verify_examples: int | None = 64,
                      score_layers: list[int] | None = None, direction_layer: str = "own", name: str | None = None,
-                     top_q: int = 256, loop_direction: str = "first", save_q: bool = False) -> dict:
+                     top_q: int = 256, loop_direction: str = "first", save_q: bool = False,
+                     score_mode: str = "raw", post_norm_writes: bool = False, balanced_kinds: bool = False,
+                     proj_mode: str = "plain", b_orth_ridge: float = 10.0, subspace_rank: int = 1,
+                     subspace_scale: float = 0.7, protect_think: bool = False) -> dict:
         """全部の部品(注意ヘッド・線形注意のヘッド・MLP のニューロン。kinds に layers を足すと層の書き込み全体も)を、方向への
         書き込みの量で順位づけし、上位を 1 個ずつ
         s=1 で射影して(verify_mode ablate なら止めて)確かめる(gne/unitwrites.py)。結果は <root>/heads/<model_id>/<name>.writes.json
@@ -3439,9 +3521,13 @@ class Session:
             raise GneError("BAD_ARGS", f"名前 {name!r} は英数字・_・-・. だけにしてください")
         self.engine.free_steer()
         S = int(select_layer) if select_layer is not None else self.weights.n_main - 2
+        ctx: dict = {}
         summ, arrays = measure_writes(self, ds, cs, select_layer=S, positions=positions, subset=subset,
                                       max_examples=max_examples, kinds=parse_kinds(kinds), direction_layer=direction_layer,
-                                      top_q=top_q, loop_direction=loop_direction, keep_q=bool(save_q), progress=self.progress)
+                                      top_q=top_q, loop_direction=loop_direction, keep_q=bool(save_q),
+                                      score_mode=score_mode, post_norm_writes=post_norm_writes,
+                                      protect_think=protect_think, subspace_rank=subspace_rank,
+                                      out_ctx=ctx, progress=self.progress)
         qarr = {k: arrays.pop(k) for k in [k for k in arrays if k.startswith("q_")]}   # .writes.npz の形は変えない
         if qarr:                                       # 質問の文を引くための対照集合(geometry が同じものか sha で確かめる)
             src = Path(contrast).resolve() if contrast else ds.meta.get("source")
@@ -3452,8 +3538,12 @@ class Session:
             Ls = sorted(set(score_layers or (score_layers_default(self, ds, b) if b is not None else [])) | {S})
             Ls = [L for L in Ls if L <= S] or [S]
             st = prepare(self, ds, cs, score_layers=Ls, primary=S, positions=positions, subset=subset,
-                         direction_layer=direction_layer, max_examples=verify_examples)
-            ver = verify_units(self, st, verify_rows(summ["rows"], int(verify_top), int(verify_sample)), mode=verify_mode,
+                         direction_layer=direction_layer, max_examples=verify_examples,
+                         proj_mode=proj_mode, b_inputs=ctx.get("b_inputs"), a_means=ctx.get("a_means"),
+                         b_orth_ridge=b_orth_ridge, extra_dirs=ctx.get("extra_dirs"),
+                         subspace_rank=subspace_rank, subspace_scale=subspace_scale)
+            ver = verify_units(self, st, verify_rows(summ["rows"], int(verify_top), int(verify_sample),
+                                                     balanced=balanced_kinds), mode=verify_mode,
                                progress=self.progress)
         pz, pj = save_writes(self, name, summ, arrays, ver)
         pq = None

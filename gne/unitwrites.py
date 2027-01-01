@@ -28,17 +28,23 @@ import dataclasses
 import json
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .headproj import TENSOR_KIND, WHOLE, ProjBuilder, ProjHead, heads_to_units, neuron_layer_ok
-from .steer import GneError, Recipe
+from .rank import SetScore as SetScore, sn_epsilon
+# Keep the NumPy-only verification and allocation helpers importable on DS41 workers.
+# The GGUF runtime is only needed by the session-backed functions.
+if TYPE_CHECKING:
+    from .headproj import ProjHead
 
 KINDS = ("attn", "linear", "neuron")
 LAYER_KINDS = ("layer_attn", "layer_mlp")     # 層の書き込み全体(注意の出力全体・MLP の出力全体)を 1 つの部品にする(v0.8.1)
 ALL_KINDS = KINDS + LAYER_KINDS
 GROUPS = {"heads": ("attn", "linear"), "neurons": ("neuron",), "neuron": ("neuron",), "all": KINDS, "layers": LAYER_KINDS}
 UNIT_KIND = {"neuron": "neuron", "layer_attn": "attn", "layer_mlp": "ffn"}   # 行の種類 → ProjHead の kind(ほかは head)
+SCORE_MODES = ("raw", "sn")                   # raw = 従来の A−B 生書き込み差 / sn = B 側分散・平均で割った S/N 比
+ALLOC_MODES = ("static", "omp")               # static = 単体効果の固定順 / omp = 残存 hard 例で動的に再順位づけ
 
 
 def kind_of_layer(session, L: int) -> str:
@@ -50,10 +56,13 @@ def _shared(session) -> bool:
     return getattr(w, "loop", None) is not None and not getattr(w, "per_visit_names", False)
 
 
-def unit_layers(session, up_to: int, kinds, loop_direction: str = "first") -> tuple[list[int], list[int]]:
+def unit_layers(session, up_to: int, kinds, loop_direction: str = "first", *,
+                allow_post_norm: bool = False) -> tuple[list[int], list[int]]:
     """候補の部品がある層(ヘッドの層, ニューロンの層)。重みを 2 回使うモデルで両方の回に当てるときは、loop_direction が
     first なら 1 回目の段、second なら 2 回目の段で表す(部品の番号の段の方向 r̂ で測り、射影する。重みは同じ)。
     層全体の部品(layer_attn・layer_mlp)を求めたときは、その層のヘッド・ニューロンも測る(層全体の書き込みはその和)。"""
+    from .steer import GneError
+
     if loop_direction not in ("first", "second"):
         raise GneError("BAD_ARGS", f"loop_direction は first(1 回目の段の方向)か second(2 回目の段の方向)です({loop_direction!r})")
     w = session.weights
@@ -70,7 +79,8 @@ def unit_layers(session, up_to: int, kinds, loop_direction: str = "first") -> tu
         if ("attn" in kinds or "linear" in kinds or "layer_attn" in kinds) and li.head_dim and li.head_writer:
             if kind_of_layer(session, L) in kinds or "layer_attn" in kinds:
                 hl.append(rep)
-        if ("neuron" in kinds or "layer_mlp" in kinds) and li.ffn == "dense" and not li.post_norm_ffn \
+        ffn_pn_ok = (not li.post_norm_ffn) or (allow_post_norm and li.post_norm_ffn != "?")
+        if ("neuron" in kinds or "layer_mlp" in kinds) and li.ffn == "dense" and ffn_pn_ok \
                 and w.has_tensor(f"blk.{w.stored(L)}.ffn_down.weight"):
             nl.append(rep)
     return sorted(hl), sorted(nl)
@@ -84,6 +94,8 @@ def visits_of(session, L: int) -> list[int]:
 def parse_kinds(spec) -> tuple[str, ...]:
     """部品の種類の指定: heads(注意 + 線形注意)/ all(+ ニューロン)/ neurons / layers(層の注意の出力全体・MLP の出力全体)か、
     attn・linear・neuron・layer_attn・layer_mlp とこれらの名前のカンマ区切り(例 heads,layers)。"""
+    from .steer import GneError
+
     if spec in (None, ""):
         return KINDS
     parts = [x.strip() for x in spec.lower().split(",") if x.strip()] if isinstance(spec, str) else \
@@ -107,6 +119,8 @@ def parse_kinds(spec) -> tuple[str, ...]:
 
 def _zero_direction_layers(builder, ds, layers) -> list[int]:
     """方向の長さが 0 の層(A と B の残差の差が 0。短い畳み込みの層の最初の数層など)。head_direction が断る層。"""
+    from .steer import GneError
+
     out = []
     for L in layers:
         try:
@@ -128,15 +142,25 @@ def measure_writes(session, ds, cs, **kw) -> tuple[dict, dict]:
 def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "last", subset: str = "all",
                     max_examples: int | None = None, kinds=KINDS, direction_layer: str = "own", top_q: int = 256,
                     candidate_layers: list[int] | None = None, loop_direction: str = "first",
-                    keep_q: bool = False, progress=None, _stack=None) -> tuple[dict, dict]:
+                    keep_q: bool = False, score_mode: str = "raw", post_norm_writes: bool = False,
+                    protect_think: bool = False, subspace_rank: int = 1, out_ctx: dict | None = None,
+                    progress=None, _stack=None) -> tuple[dict, dict]:
     """部品ごとの書き込み(と層ごとの更新のベクトル)を測る。戻り値 (まとめ, 保存する配列)。candidate_layers を渡すと、
     順位に入れる部品をその層のものに絞る(層ごとの更新のベクトルは全部の層で測る)。loop_direction は unit_layers。
     keep_q なら、質問ごと・層ごとの更新(注意の出力全体と MLP の出力全体)も q_* の配列で返す(gne heads geometry の材料。
-    float16 で、層ごとに最大の絶対値が 1024 になるよう q_scale_* で割ってある)。"""
+    float16 で、層ごとに最大の絶対値が 1024 になるよう q_scale_* で割ってある)。
+    score_mode='sn' なら B 側書き込みのばらつき・平均で割った S/N 比で順位づけする。
+    post_norm_writes=True なら post-norm 層でも RMS ヤコビアン近似の補正つきで書き込みを測る。
+    out_ctx に dict を渡すと、b_inputs / a_means / extra_dirs / unit_q_a(学習なし B 側直交射影・多方向・OMP 用)を埋めて返す。"""
+    from .headproj import ProjBuilder
+    from .steer import GneError
+
     from .attn import _names, _probe, head_out_names, writer_out_name
     from .capture import pick_act_name
     from .direction import Scorer
     from .reverse import combine, side_interventions
+    if score_mode not in SCORE_MODES:
+        raise GneError("BAD_ARGS", f"score_mode は {' / '.join(SCORE_MODES)} です({score_mode!r})")
     t0 = time.perf_counter()
     e, w = session.engine, session.weights
     S = int(select_layer)
@@ -148,15 +172,16 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     sides_iv = side_interventions(session, cs) if cs.has_recipes else {"A": (None, None), "B": (None, None)}
     plan = getattr(w, "loop", None)
     shared = _shared(session)
-    builder = ProjBuilder(w, session.direction_set, direction_layer=direction_layer, keep_w=4)
+    builder = ProjBuilder(w, session.direction_set, direction_layer=direction_layer, keep_w=4,
+                          correction=bool(getattr(session, "proj_correction", True)))
     rS = ds.unit(S).astype(np.float64)
-    hl, nl = unit_layers(session, S - 1, kinds, loop_direction)
+    hl, nl = unit_layers(session, S - 1, kinds, loop_direction, allow_post_norm=bool(post_norm_writes))
     pn = [L for L in hl if w.arch.layers[w.stored(L)].post_norm_mixer not in ("", "?")]
-    if pn:                                           # 出力のあとの正規化: 書き込みの量の点数が残差での寄与を表さない(B3 の補正までは実行しない)
+    if pn and not post_norm_writes:                  # 出力のあとの正規化: 書き込みの量の点数が残差での寄与を表さない(既定は従来どおり拒否)
         raise GneError("ARCH_UNSUPPORTED", f"層 {', '.join(map(str, pn[:6]))}{' …' if len(pn) > 6 else ''} は注意(混ぜる層)の出力のあとに正規化が"
                        "あるので、書き込みの量での順位づけは実行しません。理由: 点数(正規化の前の書き込み)が残差での寄与を表さない"
                        "ためです(LFM3-1.7B・Gemma 3 1B で測った、正規化のあとの寄与との順位相関は中央値 0.85、最小 −0.12)",
-                       "代わりに --rank causal(止めて選ぶ)を使ってください。正規化を補正した点数が次の版で入るまでの扱いです")
+                       "代わりに --rank causal(止めて選ぶ)か --post-norm-writes(補正つき書き込み順位)を使ってください")
     pu = [L for L in hl if w.arch.layers[w.stored(L)].post_norm_mixer == "?"]
     if pu:                                           # 表に無い arch の post_attention_norm(MLP の手前か、出力のあとか、確かめていない)
         session.warn(f"層 {', '.join(map(str, pu[:6]))} の post_attention_norm が、注意の出力のあとの正規化か MLP の手前の正規化か、"
@@ -206,7 +231,8 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     lacking_heads = [L for L in head_exec if L not in hon and (L in hl or (shared and plan is not None and plan.stored(L) in hl))]
     if lacking_heads:
         raise GneError("ARCH_UNSUPPORTED", f"層 {lacking_heads[:6]} のヘッドの出力の手前のテンソルが捕捉できません")
-    nlist_exec = sorted({V for L in nl for V in visits_of(session, L)})
+    exec_set = set(exec_layers)
+    nlist_exec = sorted({V for L in nl for V in visits_of(session, L) if V in exec_set})
     lacking_act = [L for L in nlist_exec if not act.get(L)]
     if lacking_act:
         raise GneError("ARCH_UNSUPPORTED", f"層 {lacking_act[:6]} の MLP の活性(ffn_down の入力)が捕捉できません")
@@ -214,6 +240,13 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     # 質問ごと: 層ごとの (c·ヘッドの出力) の位置の平均 (n_in,)、(c·活性) の位置の平均 (n_ff,)、捕まえた出力の位置の平均 (n_embd,)
     per = {s: {"mx": {L: [] for L in hon}, "ma": {L: [] for L in act if act[L]}, "mo": {L: [] for L in mixn},
                "fo": {L: [] for L in ffnn}, "lo": {L: [] for L in exec_layers}, "pl": {L: [] for L in hc_ple}, "pS": []} for s in "AB"}
+    # </think> 保護空間用: protect_think=True かつ思考ありのとき、同じ prefill の got から close_id 直前位置の活性を追加コスト 0 で集める
+    think_close_id = None
+    if protect_think and out_ctx is not None and sc.think[0]:
+        from .think import ThinkFormat
+        think_close_id = ThinkFormat(e).close_id
+    think_prot = {"mx": {L: [] for L in hon}, "ma": {L: [] for L in act if act[L]}}
+    n_think_prot = 0
     n_embd_ = session.meta.n_embd
     total, done = len(items["A"]) + len(items["B"]), 0
     try:
@@ -227,6 +260,12 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                 got = probe.take()
                 T = len(ids)
                 rr = np.arange(T)[rows]
+                tc_pos = None
+                if think_close_id is not None and think_close_id in ids:
+                    k_tc = ids.index(think_close_id)
+                    if k_tc >= 1:
+                        tc_pos = k_tc - 1
+                        n_think_prot += 1
                 for L in exec_layers:
                     ca = cm = None
                     if L in mhc:
@@ -252,11 +291,16 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                         if a is None:
                             raise GneError("ARCH_UNSUPPORTED", f"{hon[L]} が捕捉できません")
                         per[side]["mx"][L].append(wmean(a, ca).astype(np.float32))
+                        if tc_pos is not None and tc_pos < a.shape[0]:
+                            think_prot["mx"][L].append(a[tc_pos].astype(np.float32))
                     if L in per[side]["ma"]:
                         a = got.get(act[L])
                         if a is None:
                             raise GneError("ARCH_UNSUPPORTED", f"{act[L]} が捕捉できません")
-                        per[side]["ma"][L].append((wmean(a, cm) * scale.get(w.stored(L), 1.0)).astype(np.float32))
+                        sc_ff = scale.get(w.stored(L), 1.0)
+                        per[side]["ma"][L].append((wmean(a, cm) * sc_ff).astype(np.float32))
+                        if tc_pos is not None and tc_pos < a.shape[0]:
+                            think_prot["ma"][L].append((a[tc_pos].astype(np.float64) * sc_ff).astype(np.float32))
                     if L in mixn and mixn[L] in got:
                         per[side]["mo"][L].append(wmean(got[mixn[L]], ca).astype(np.float32))
                     if L in ffnn and ffnn[L] in got:
@@ -395,15 +439,33 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
     layer_scores = sorted(({"layer": L, "attn": v[0], "mlp": v[1], "attn_share": v[0] / gap if abs(gap) > 1e-12 else None,
                             "mlp_share": v[1] / gap if abs(gap) > 1e-12 else None} for L, v in lay.items()),
                           key=lambda d_: -max(d_["attn"], d_["mlp"]))
-    # 部品ごとの書き込み
-    rows_h = []                                        # (層, 番号, 種類, a_own, b_own, a_sel, b_sel)
+    # 部品ごとの書き込み(post_norm_writes=True のときは post-norm の γ/rms で残差寄与へ補正)
+    from .postnorm import eps_of as _pn_eps, gamma as _pn_gamma
+
+    def _eff_dir(L_exec: int, side: str, r_vec: np.ndarray) -> np.ndarray:
+        if not post_norm_writes:
+            return r_vec
+        g_pn = _pn_gamma(w, L_exec, side)
+        if g_pn is None:
+            return r_vec
+        li_ = arch.layers[L_exec]
+        if getattr(li_, "post_norm_kind", "rms") == "scale":
+            return r_vec * g_pn
+        yk = "mlp" if side == "ffn" else ("attn" if li_.mixer == "attention" else "linear")
+        y_ref = upd[f"{yk}_a"][L_exec].astype(np.float64)
+        rms = float(np.sqrt(np.mean(y_ref * y_ref) + _pn_eps(w)))
+        return (r_vec * g_pn) / max(rms, 1e-6)
+
+    rows_h = []                                        # (層, 番号, 種類, a_own, b_own, a_sel, b_sel, var_b_sel)
     hq = {"A": [], "B": []}
+    layer_attn_var_b: dict[int, float] = {}
     for L in hl:
         r, _ = builder.r_of(L, ds.name)
         r = r.astype(np.float64)
         cs_ = float(r @ rS)
+        r_eff = _eff_dir(L, "mixer", r)
         li = arch.layers[L]
-        U = (r @ builder.W(L)).reshape(li.n_head, li.head_dim)
+        U = (r_eff @ builder.W(L)).reshape(li.n_head, li.head_dim)
         own = {s: np.zeros((nq[s], li.n_head)) for s in "AB"}
         sel = {s: np.zeros((nq[s], li.n_head)) for s in "AB"}
         for V in visits_of(session, L):
@@ -416,58 +478,98 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
                 if V <= S:
                     sel[s] += q * cs_
         for V in visits_of(session, L):
-            cos_sel[V] = cs_ if np.isnan(cos_sel[V]) else cos_sel[V]
+            if V < len(cos_sel):
+                cos_sel[V] = cs_ if np.isnan(cos_sel[V]) else cos_sel[V]
         k = kind_of_layer(session, L)
+        var_b_h = np.var(sel["B"], axis=0) if nq["B"] > 1 else np.zeros(li.n_head)
+        layer_attn_var_b[L] = float(np.var(sel["B"].sum(axis=1))) if nq["B"] > 1 else 0.0
         for h in range(li.n_head):
-            rows_h.append((L, h, k, own["A"][:, h].mean(), own["B"][:, h].mean(), sel["A"][:, h].mean(), sel["B"][:, h].mean()))
+            rows_h.append((L, h, k, own["A"][:, h].mean(), own["B"][:, h].mean(),
+                           sel["A"][:, h].mean(), sel["B"][:, h].mean(), float(var_b_h[h])))
         hq["A"].append(own["A"])
         hq["B"].append(own["B"])
-    neu = {}                                           # 層 → (a_own, b_own, a_sel, b_sel) (n_ff,)
+    neu = {}                                           # 層 → (a_own, b_own, a_sel, b_sel, g, cs_, var_b_sel, layer_var_b)
     for L in nl:
         r, _ = builder.r_of(L, ds.name)
         r = r.astype(np.float64)
         cs_ = float(r @ rS)
-        g = builder.W(L, "neuron").T.astype(np.float64) @ r       # (n_ff,)
-        acc = {k: np.zeros_like(g) for k in ("ao", "bo", "as", "bs")}
+        r_eff = _eff_dir(L, "ffn", r)
+        g = builder.W(L, "neuron").T.astype(np.float64) @ r_eff       # (n_ff,)
+        acc = {k: np.zeros_like(g) for k in ("ao", "bo", "as", "bs", "bs2")}
+        b_layer_vec = np.zeros(nq["B"], dtype=np.float64)
         for V in visits_of(session, L):
             if V not in per["A"]["ma"]:
                 continue
             mA = stack("A", "ma", V).mean(axis=0)
-            mB = stack("B", "ma", V).mean(axis=0)
+            XB = stack("B", "ma", V)
+            mB = XB.mean(axis=0)
             acc["ao"] += mA * g
             acc["bo"] += mB * g
             if V <= S:
                 acc["as"] += mA * g * cs_
                 acc["bs"] += mB * g * cs_
+                acc["bs2"] += (XB * XB).mean(axis=0) * ((g * cs_) ** 2)
+                b_layer_vec += (XB @ g) * cs_
         for V in visits_of(session, L):
-            cos_sel[V] = cs_ if np.isnan(cos_sel[V]) else cos_sel[V]
-        neu[L] = (acc["ao"], acc["bo"], acc["as"], acc["bs"], g, cs_)
-    # 順位
-    units = []                                         # (点数, 種類, 層, 番号, a_own, b_own, a_sel, b_sel)
-    for L, h, k, ao, bo, as_, bs in rows_h:
-        if k in kinds:
-            units.append((as_ - bs, k, L, h, ao, bo, as_, bs))
+            if V < len(cos_sel):
+                cos_sel[V] = cs_ if np.isnan(cos_sel[V]) else cos_sel[V]
+        var_b_n = np.maximum(0.0, acc["bs2"] - acc["bs"] ** 2)
+        layer_var_b = float(np.var(b_layer_vec)) if nq["B"] > 1 else 0.0
+        neu[L] = (acc["ao"], acc["bo"], acc["as"], acc["bs"], g, cs_, var_b_n, layer_var_b)
+    # 順位 (score_mode: "raw" = as - bs / "sn" = (as - bs) / sqrt(var_b + bs^2 + eps^2))
+    units = []                                         # (順位点, raw点, sn点, 種類, 層, 番号, a_own, b_own, a_sel, b_sel)
+    if rows_h:
+        h_raw = np.array([x[5] - x[6] for x in rows_h], np.float64)
+        h_brms = np.array([np.sqrt(max(x[7], 0.0) + x[6] * x[6]) for x in rows_h], np.float64)
+        eps_h = sn_epsilon(h_raw, h_brms)
+        for (L, h, k, ao, bo, as_, bs, vb), raw_sc in zip(rows_h, h_raw):
+            if k in kinds:
+                sn_sc = float(raw_sc / np.sqrt(max(vb, 0.0) + bs * bs + eps_h * eps_h))
+                rank_sc = sn_sc if score_mode == "sn" else float(raw_sc)
+                units.append((rank_sc, float(raw_sc), sn_sc, k, L, h, ao, bo, as_, bs))
     big = []
-    if "neuron" in kinds:
-        for L, (ao, bo, as_, bs, _, _) in neu.items():
-            sc_ = as_ - bs
-            top = np.argsort(-sc_)[:max(top_q, 64)]   # 全部を行にすると重いので、層ごとに上位だけ並べる(合計は配列で)
-            big += [(float(sc_[n]), "neuron", L, int(n), float(ao[n]), float(bo[n]), float(as_[n]), float(bs[n])) for n in top]
+    if "neuron" in kinds and neu:
+        n_raw_sample = np.concatenate([v[2] - v[3] for v in neu.values()])
+        n_brms_sample = np.concatenate([np.sqrt(np.maximum(v[6], 0.0) + v[3] * v[3]) for v in neu.values()])
+        eps_n = sn_epsilon(n_raw_sample, n_brms_sample)
+        for L, (ao, bo, as_, bs, _, _, vb_n, _) in neu.items():
+            raw_v = as_ - bs
+            sn_v = raw_v / np.sqrt(np.maximum(vb_n, 0.0) + bs * bs + eps_n * eps_n)
+            rank_v = sn_v if score_mode == "sn" else raw_v
+            top = np.argsort(-rank_v)[:max(top_q, 64)] # 全部を行にすると重いので、層ごとに上位だけ並べる(合計は配列で)
+            big += [(float(rank_v[n]), float(raw_v[n]), float(sn_v[n]), "neuron", L, int(n),
+                     float(ao[n]), float(bo[n]), float(as_[n]), float(bs[n])) for n in top]
     units += big
-    if "layer_attn" in kinds:                          # 層の注意の出力全体 = その層の全部のヘッドの和
+    if "layer_attn" in kinds and hl:                   # 層の注意の出力全体 = その層の全部のヘッドの和
+        la_items = []
         for L in hl:
             xs = [x for x in rows_h if x[0] == L]
-            units.append((sum(x[5] - x[6] for x in xs), "layer_attn", L, -1, sum(x[3] for x in xs), sum(x[4] for x in xs),
-                          sum(x[5] for x in xs), sum(x[6] for x in xs)))
-    if "layer_mlp" in kinds:                           # 層の MLP の出力全体 = その層の全部のニューロンの和
-        for L, (ao, bo, as_, bs, _, _) in neu.items():
-            units.append((float((as_ - bs).sum()), "layer_mlp", L, -1, float(ao.sum()), float(bo.sum()), float(as_.sum()), float(bs.sum())))
+            as_l = sum(x[5] for x in xs)
+            bs_l = sum(x[6] for x in xs)
+            la_items.append((L, sum(x[3] for x in xs), sum(x[4] for x in xs), as_l, bs_l, layer_attn_var_b.get(L, 0.0)))
+        la_raw = np.array([x[3] - x[4] for x in la_items], np.float64)
+        la_brms = np.array([np.sqrt(max(x[5], 0.0) + x[4] * x[4]) for x in la_items], np.float64)
+        eps_la = sn_epsilon(la_raw, la_brms)
+        for (L, ao_l, bo_l, as_l, bs_l, vb_l), raw_sc in zip(la_items, la_raw):
+            sn_sc = float(raw_sc / np.sqrt(max(vb_l, 0.0) + bs_l * bs_l + eps_la * eps_la))
+            rank_sc = sn_sc if score_mode == "sn" else float(raw_sc)
+            units.append((rank_sc, float(raw_sc), sn_sc, "layer_attn", L, -1, ao_l, bo_l, as_l, bs_l))
+    if "layer_mlp" in kinds and neu:                   # 層の MLP の出力全体 = その層の全部のニューロンの和
+        lm_items = [(L, float(ao.sum()), float(bo.sum()), float(as_.sum()), float(bs.sum()), float(lvb))
+                    for L, (ao, bo, as_, bs, _, _, _, lvb) in neu.items()]
+        lm_raw = np.array([x[3] - x[4] for x in lm_items], np.float64)
+        lm_brms = np.array([np.sqrt(max(x[5], 0.0) + x[4] * x[4]) for x in lm_items], np.float64)
+        eps_lm = sn_epsilon(lm_raw, lm_brms)
+        for (L, ao_l, bo_l, as_l, bs_l, vb_l), raw_sc in zip(lm_items, lm_raw):
+            sn_sc = float(raw_sc / np.sqrt(max(vb_l, 0.0) + bs_l * bs_l + eps_lm * eps_lm))
+            rank_sc = sn_sc if score_mode == "sn" else float(raw_sc)
+            units.append((rank_sc, float(raw_sc), sn_sc, "layer_mlp", L, -1, ao_l, bo_l, as_l, bs_l))
     units.sort(key=lambda x: -x[0])
     totals = {k: 0.0 for k in ALL_KINDS}
     for x in rows_h:
         totals[x[2]] += x[5] - x[6]
         totals["layer_attn"] += x[5] - x[6]
-    for L, (_, _, as_, bs, _, _) in neu.items():
+    for L, (_, _, as_, bs, _, _, _, _) in neu.items():
         totals["neuron"] += float((as_ - bs).sum())
         totals["layer_mlp"] += float((as_ - bs).sum())
 
@@ -475,10 +577,11 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         if k in LAYER_KINDS:
             return f"{L}:{UNIT_KIND[k]}"
         return f"{L}:{'N' if k == 'neuron' else 'H'}{i}"
-    rows = [{"label": label(k, L, i), "layer": L, "index": i, "kind": k, "score": float(sc_),
-             "share": float(sc_ / gap) if abs(gap) > 1e-12 else None,
+    rows = [{"label": label(k, L, i), "layer": L, "index": i, "kind": k, "score": float(rank_sc),
+             "raw_score": float(raw_sc), "sn_score": float(sn_sc),
+             "share": float(raw_sc / gap) if abs(gap) > 1e-12 else None,
              "own": float(ao - bo), "a_own": float(ao), "b_own": float(bo), "a_sel": float(as_), "b_sel": float(bs)}
-            for sc_, k, L, i, ao, bo, as_, bs in units]
+            for rank_sc, raw_sc, sn_sc, k, L, i, ao, bo, as_, bs in units]
     # 質問ごとの値(上位の部品)
     topu = [r for r in rows[:top_q]]
     tq = {"A": np.zeros((nq["A"], len(topu)), np.float32), "B": np.zeros((nq["B"], len(topu)), np.float32)}
@@ -532,17 +635,61 @@ def _measure_writes(session, ds, cs, *, select_layer: int, positions: str = "las
         arrays.update({f"q_upd_{k}": v for k, v in qup.items()}, **{f"q_scale_{k}": v for k, v in qsc.items()},
                       q_index_a=np.array(qidx["A"], np.int32), q_index_b=np.array(qidx["B"], np.int32),
                       q_paired=np.bool_(not cs.separate_prompts and qidx["A"] == qidx["B"]))
-    for L, (ao, bo, as_, bs, _, _) in neu.items():
+    for L, (ao, bo, as_, bs, _, _, _, _) in neu.items():
         arrays[f"neuron_a_own_{L}"] = ao.astype(np.float32)
         arrays[f"neuron_b_own_{L}"] = bo.astype(np.float32)
         arrays[f"neuron_a_sel_{L}"] = as_.astype(np.float32)
         arrays[f"neuron_b_sel_{L}"] = bs.astype(np.float32)
+    if out_ctx is not None:
+        # B 側直交射影(b_orth)・</think> 保護・rank-k 部分空間・OMP 用のインメモリ文脈(追加推論ゼロ)
+        b_inputs: dict[tuple[int, str], np.ndarray] = {}
+        a_means: dict[tuple[int, str], np.ndarray] = {}
+        for L in hl:
+            Ls = w.stored(L) if shared else L
+            xb_parts, xa_parts = [], []
+            for V in visits_of(session, L):
+                if V in per["B"]["mx"] and per["B"]["mx"][V]:
+                    xb_parts.append(np.stack(per["B"]["mx"][V]).astype(np.float32))
+                if V in per["A"]["mx"] and per["A"]["mx"][V]:
+                    xa_parts.append(np.stack(per["A"]["mx"][V]).astype(np.float32))
+                if protect_think and think_prot["mx"].get(V):
+                    xb_parts.append(np.stack(think_prot["mx"][V]).astype(np.float32))
+            if xb_parts:
+                b_inputs[(Ls, "head")] = np.concatenate(xb_parts, axis=0)
+            if xa_parts:
+                a_means[(Ls, "head")] = np.concatenate(xa_parts, axis=0).mean(axis=0).astype(np.float32)
+        for L in nl:
+            Ls = w.stored(L) if shared else L
+            xb_parts, xa_parts = [], []
+            for V in visits_of(session, L):
+                if V in per["B"]["ma"] and per["B"]["ma"][V]:
+                    xb_parts.append(np.stack(per["B"]["ma"][V]).astype(np.float32))
+                if V in per["A"]["ma"] and per["A"]["ma"][V]:
+                    xa_parts.append(np.stack(per["A"]["ma"][V]).astype(np.float32))
+                if protect_think and think_prot["ma"].get(V):
+                    xb_parts.append(np.stack(think_prot["ma"][V]).astype(np.float32))
+            if xb_parts:
+                b_inputs[(Ls, "neuron")] = np.concatenate(xb_parts, axis=0)
+            if xa_parts:
+                a_means[(Ls, "neuron")] = np.concatenate(xa_parts, axis=0).mean(axis=0).astype(np.float32)
+        extra_dirs: dict[int, np.ndarray] = {}
+        if int(subspace_rank) > 1:
+            from .headproj import build_subspace_dirs
+            res_a = {L: np.stack(per["A"]["lo"][L]) for L in exec_layers if per["A"]["lo"].get(L)}
+            res_b = {L: np.stack(per["B"]["lo"][L]) for L in exec_layers if per["B"]["lo"].get(L)}
+            extra_dirs = build_subspace_dirs(res_a, res_b, ds, rank=int(subspace_rank))
+        unit_q_a = {r_["label"]: tq["A"][:, j].copy() for j, r_ in enumerate(topu)}
+        out_ctx.update(b_inputs=b_inputs, a_means=a_means, extra_dirs=extra_dirs,
+                       unit_q_a=unit_q_a, n_think_protect=n_think_prot, qidx_a=list(qidx["A"]))
     by_kind_n = {k: sum(1 for x in rows_h if x[2] == k) if k in kinds else 0 for k in ("attn", "linear")}
     by_kind_n["neuron"] = int(sum(v[0].size for v in neu.values())) if "neuron" in kinds else 0
     by_kind_n["layer_attn"] = len(hl) if "layer_attn" in kinds else 0
     by_kind_n["layer_mlp"] = len(neu) if "layer_mlp" in kinds else 0
     summary = {"direction": ds.name, "select_layer": S, "positions": positions, "subset": subset,
                "max_examples": max_examples, "kinds": list(kinds), "direction_layer": direction_layer,
+               "score_mode": score_mode, "post_norm_writes": bool(post_norm_writes),
+               "protect_think": bool(protect_think), "n_think_protect": n_think_prot,
+               "subspace_rank": int(subspace_rank),
                "n": nq, "skipped_long": skipped, "gap": gap,
                "base": {"A": float(np.mean(per["A"]["pS"])), "B": float(np.mean(per["B"]["pS"]))},
                "n_units": by_kind_n, "head_layers": hl, "neuron_layers": nl, "layer_scores": layer_scores,
@@ -575,6 +722,8 @@ def hc_write_coefs(got: dict, L: int, rr, hc: int, attn_name: str, ple: bool = F
     fit ≈ 0、cos ≈ 1。fit = ‖差_s − w_s·y‖ / ‖y‖ の最大(足された量のうち、y の定数倍で説明できない分)。cos = 差と y の |cos| の
     最小で、倍率が 0.01 より大きい流れだけで数える(倍率がほぼ 0 の流れは、差そのものが丸めの誤差なので、向きに意味がない。
     実物の Qwen4-35B-A3B では、注意の倍率が 0 に張り付く流れがある)。"""
+    from .steer import GneError
+
     def streams(name):
         a = got.get(name)
         if a is None:
@@ -613,6 +762,9 @@ def mhc_set(plan, L: int) -> set:
 
 
 def _dense_ok(w, L: int) -> bool:
+    from .headproj import neuron_layer_ok
+    from .steer import GneError
+
     try:
         neuron_layer_ok(w, L)
         return True
@@ -623,6 +775,8 @@ def _dense_ok(w, L: int) -> bool:
 # --- 2. 確かめ(1 個ずつ流し直す)---------------------------------------------------------------------------
 
 def unit_of(row: dict, s: float, direction: str) -> ProjHead:
+    from .headproj import ProjHead
+
     return ProjHead(int(row["layer"]), int(row["index"]), float(s), direction, UNIT_KIND.get(row["kind"], "head"),
                     None if row.get("expert") is None else int(row["expert"]))      # 専門家のニューロン(Inkling 2)
 
@@ -638,20 +792,113 @@ def ablate_unit_tensors(st, row: dict) -> dict:
     return {st.builder.block(L, i, "neuron")[0]: (A, (-W[:, i:i + 1]).astype(np.float32))}
 
 
-def verify_rows(rows: list[dict], top: int, sample: int = 0) -> list[dict]:
+def verify_rows(rows: list[dict], top: int, sample: int = 0, *, balanced: bool = False) -> list[dict]:
     """確かめる部品: 点数が正の上位 top 個と、その下(top〜4·top 位)から等間隔に sample 個(順位相関を上位だけの狭い範囲で
-    測らないため。sample の部品も組の候補になる)。"""
+    測らないため。sample の部品も組の候補になる)。
+    balanced=True のときは、attn / linear(ssm_out) / neuron / layer_attn / layer_mlp の各種別から均等枠で先に選抜し、
+    粒度の違いでニューロンや別種別が押し出されるのを防ぐ。"""
     pos = [r for r in rows if r["score"] > 0]
-    out = [dict(r, sampled=False) for r in pos[:max(1, int(top))]]
-    rest = pos[int(top):4 * int(top)]
+    k_top = max(1, int(top))
+    if not balanced or not pos:
+        out = [dict(r, sampled=False) for r in pos[:k_top]]
+        rest = pos[k_top:4 * k_top]
+    else:
+        present = [k for k in ALL_KINDS if any(r["kind"] == k for r in pos)]
+        quota = max(1, k_top // max(1, len(present)))
+        picked_labels: set[str] = set()
+        out = []
+        for k in present:
+            cnt = 0
+            for r in pos:
+                if r["kind"] == k and r["label"] not in picked_labels:
+                    out.append(dict(r, sampled=False))
+                    picked_labels.add(r["label"])
+                    cnt += 1
+                    if cnt >= quota or len(out) >= k_top:
+                        break
+        for r in pos:
+            if len(out) >= k_top:
+                break
+            if r["label"] not in picked_labels:
+                out.append(dict(r, sampled=False))
+                picked_labels.add(r["label"])
+        rest = [r for r in pos if r["label"] not in picked_labels][:3 * k_top]
     if sample and rest:
         idx = sorted({int(i) for i in np.linspace(0, len(rest) - 1, min(int(sample), len(rest))).round()})
         out += [dict(rest[i], sampled=True) for i in idx]
     return out
 
 
+def screen_indirect_layers(session, st, all_rows: list[dict], *, existing_labels: set[str] | None = None,
+                           top_layers: int = 3, per_layer: int = 4, loop_direction: str = "first",
+                           progress=None) -> dict:
+    """直接書き込みが見落とす「上流の引き金(間接経路)」を拾うための層×種別スクリーニング(学習なし)。
+    選ぶ層 S より前の各層について layer_attn / layer_mlp を 1 層ずつ s=1 で射影して実測の effect を測り、
+    実測 effect が高いのに上位候補にまだ少ない層の上位ユニットを追加候補として返す。"""
+    from .headproj import ProjHead, neuron_layer_ok
+    from .steer import GneError
+
+    from .causal import _row_common
+    w = session.weights
+    S = int(st.primary)
+    plan = getattr(w, "loop", None)
+    shared = _shared(session)
+    seen_labels = set(existing_labels or ())
+    probes: list[tuple[int, str, ProjHead]] = []
+    for li in w.arch.layers:
+        L = li.index
+        if shared and plan is not None and plan.second(L):
+            continue
+        rep = L + plan.shift if shared and plan is not None and loop_direction == "second" and plan.visit(L) == 1 else L
+        if rep >= S:
+            continue
+        if li.head_dim and li.head_writer:
+            probes.append((rep, "layer_attn", ProjHead(rep, -1, 1.0, st.ds.name, "attn")))
+        if li.ffn == "dense" and w.has_tensor(f"blk.{w.stored(L)}.ffn_down.weight"):
+            try:
+                neuron_layer_ok(w, L, allow_post_norm=st.builder.correction)
+                probes.append((rep, "layer_mlp", ProjHead(rep, -1, 1.0, st.ds.name, "ffn")))
+            except GneError:
+                pass
+    layer_res = []
+    for idx, (L, lkind, u) in enumerate(probes):
+        try:
+            tens = st.builder.tensors([u])
+        except GneError:
+            continue
+        with st.tmp.use(tens) as lora:
+            got = st.measure(lora)
+        m = _row_common(st, got, st.base)
+        eff = float(m["causal"] - abs(m.get("b_side_delta") or 0.0))
+        orth = float(m.get("drift_orth_b") or 0.0)
+        layer_res.append({"layer": L, "kind": lkind, "effect": eff, "causal": float(m["causal"]),
+                          "b_drift_orth": orth, "excluded": orth > 0.5})
+        if progress:
+            progress(idx + 1, len(probes), f"indirect screen: L{L} {lkind}")
+    valid = [r for r in layer_res if not r["excluded"] and r["effect"] > 0]
+    valid.sort(key=lambda r: -r["effect"])
+    extra_rows: list[dict] = []
+    picked_layers: set[tuple[int, str]] = set()
+    for lr in valid:
+        if len(picked_layers) >= max(1, int(top_layers)):
+            break
+        L, lkind = lr["layer"], lr["kind"]
+        match_kinds = ("attn", "linear", "layer_attn") if lkind == "layer_attn" else ("neuron", "layer_mlp")
+        cands = [r for r in all_rows if r["layer"] == L and r["kind"] in match_kinds and r["label"] not in seen_labels]
+        if not cands:
+            continue
+        picked_layers.add((L, lkind))
+        for r in cands[:max(1, int(per_layer))]:
+            extra_rows.append(dict(r, sampled=False, indirect=True))
+            seen_labels.add(r["label"])
+    return {"extra_rows": extra_rows, "layers": valid[:12],
+            "top_layers": [{"layer": L, "kind": lk} for L, lk in sorted(picked_layers)]}
+
+
 def verify_units(session, st, rows: list[dict], *, mode: str = "proj", progress=None) -> dict:
     """上位の部品を 1 個ずつ s=1 で射影して(ablate なら出力を 0 にして)、因果スクリーニングと同じ物差しで測る。"""
+    from .steer import GneError
+
     from .causal import _row_common, spearman
     if mode not in ("proj", "ablate"):
         raise GneError("BAD_ARGS", "確かめ方は proj(s=1 で射影)か ablate(出力を 0)です")
@@ -690,36 +937,25 @@ GAIN_TOL = 0.01          # 倍率を上げて「組の効きが良くなった�
 GAIN_PATIENCE = 2        # 良くならない格子の点がこの数だけ続いたら、それ以上は上げない
 
 
-class SetScore:
-    """組の物差し(A 側の下がり・B 側の変化・直交成分のずれ → 組の効きと上限)。base_* は無介入の値。"""
-
-    def __init__(self, base_a: float, base_b: float, drift_max: float, b_move_max: float):
-        self.base_a, self.base_b = float(base_a), float(base_b)
-        self.gap = abs(self.base_a - self.base_b) or 1.0
-        self.sign = 1.0 if self.base_a >= self.base_b else -1.0
-        self.drift_max, self.b_move_max = float(drift_max), float(b_move_max)
-
-    def point(self, alpha: float, a_mean: float, b_mean: float, b_orth: float) -> dict:
-        b_delta = float(b_mean) - self.base_b
-        toward = self.sign * b_delta / self.gap                     # B 側が A 側へ動いた量(差に対する割合。正 = A 側へ)
-        why = "b_move" if toward > self.b_move_max else "drift" if b_orth > self.drift_max else None
-        return {"alpha": float(alpha), "a_mean": float(a_mean), "b_delta": b_delta, "b_toward": toward,
-                "b_orth": float(b_orth), "effect": (self.base_a - float(a_mean)) * self.sign - abs(b_delta),
-                "feasible": why is None, "over": why}
-
-
 def allocate_units(session, st, verified: list[dict], *, target: float, n_units=(24, 12, 6), s_max: float = 30.0,
                    drift_max: float = 0.5, b_move_max: float = B_MOVE_MAX, name: str, direction_layer: str = "own",
                    remain_threshold: float | None = None, max_examples: int | None = None, strength: str = "per_unit",
-                   hard: int = 16, progress=None) -> dict:
+                   hard: int = 16, alloc_mode: str = "static", unit_q_a: dict[str, np.ndarray] | None = None,
+                   unit_qidx_a: list[int] | None = None, progress=None) -> dict:
     """確かめた部品で組を作る(モジュールの説明の 3)。表の形は heads allocate と同じ(n_heads = 組の部品の数の上限)。
     表とは別に、倍率を上げる前の組(採った部品を全部 s=1)を s1 に入れる。strength は s=1 の組が目標に届かないときの強さの
     決め方: per_unit(既定。部品ごとに、残りやすい質問 hard 個での効率に比例して上げる、_tune)/ uniform(全部を同じ倍率、_raise。
-    v0.8.0〜0.8.2)。"""
+    v0.8.0〜0.8.2)。alloc_mode='omp' のときは、組を 1 個足すごとに「まだ目標を超えて残っている質問」での書き込み量で
+    残り候補を動的に選び直す(追加 prefill ゼロ)。"""
+    from .headproj import ProjHead, TENSOR_KIND, WHOLE, heads_to_units
+    from .steer import GneError, Recipe
+
     from .causal import a_values, question_values
     from .direction import drift
     if strength not in STRENGTHS:
         raise GneError("BAD_ARGS", f"strength は {' / '.join(STRENGTHS)} です({strength!r})")
+    if alloc_mode not in ALLOC_MODES:
+        raise GneError("BAD_ARGS", f"alloc_mode は {' / '.join(ALLOC_MODES)} です({alloc_mode!r})")
     t_all = time.perf_counter()
     S = st.primary
     ds = st.ds
@@ -770,9 +1006,44 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
 
     def tkey(u: ProjHead) -> tuple[int, str]:  # 書き込む行列(重みを持つ層と、ヘッドの行列か MLP の行列か)
         return (w.stored(u.layer), TENSOR_KIND[u.kind])
-    for r in pool:
+
+    cur_a_vals = np.asarray(st.base["A"][S], dtype=np.float64)
+    # OMP 用に unit_q_a を scorer の A 側添字(max_examples 間引き後)へ揃える
+    omp_q_a: dict[str, np.ndarray] = {}
+    if alloc_mode == "omp" and unit_q_a:
+        sc_idx = getattr(st.scorer, "index_side", None)
+        sc_a = sc_idx.get("A") if isinstance(sc_idx, dict) else None
+        if unit_qidx_a is not None and sc_a is not None and len(sc_a) == len(a_all):
+            pos_map = {int(orig): pos for pos, orig in enumerate(unit_qidx_a)}
+            take = [pos_map.get(int(orig), -1) for orig in sc_a]
+            if all(t >= 0 for t in take):
+                take_arr = np.array(take, dtype=np.int64)
+                omp_q_a = {lab: np.asarray(arr, dtype=np.float64)[take_arr] for lab, arr in unit_q_a.items()
+                           if len(arr) > int(take_arr.max())}
+        if not omp_q_a:
+            omp_q_a = {lab: np.asarray(arr, dtype=np.float64) for lab, arr in unit_q_a.items()
+                       if len(arr) >= len(a_all)}
+
+    remaining_pool = list(pool)
+    while remaining_pool:
         if len(chosen) >= nmax or cur["a_mean"] <= target:
             break
+        if alloc_mode == "omp" and omp_q_a:
+            rem_idx = np.where(cur_a_vals > thr)[0]
+            if rem_idx.size > 0:
+                def _omp_prio(row_):
+                    q = omp_q_a.get(row_["label"])
+                    if q is None or len(q) <= int(rem_idx.max()):
+                        return float(row_["effect"])
+                    hw = float(np.maximum(q[rem_idx], 0.0).mean())
+                    aw = float(np.maximum(q, 0.0).mean()) + 1e-6
+                    return float(row_["effect"]) * (0.5 + hw / aw)
+                best_i = max(range(len(remaining_pool)), key=lambda i: _omp_prio(remaining_pool[i]))
+                r = remaining_pool.pop(best_i)
+            else:
+                r = remaining_pool.pop(0)
+        else:
+            r = remaining_pool.pop(0)
         u = unit_of(r, 1.0, ds.name)
         # 層全体の部品と、その層の同じ行列の個別の部品は二重に引くことになるので、両方は入れない: 層全体を試すときは、
         # 組の中の同じ行列の個別の部品と入れ替えて比べる。層全体が組にあれば、その行列の個別の部品は試さない
@@ -793,6 +1064,8 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
         if ok:
             chosen = trial
             cur = g
+            if "a_vals" in g:
+                cur_a_vals = np.asarray(g["a_vals"], dtype=np.float64)
             at1[tuple(c.spec() for c in chosen)] = g
 
     def finish(units: list[ProjHead], alpha: float | None, label: str, strengths: list[float] | None = None) -> dict:
@@ -806,6 +1079,13 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
         rec = Recipe(heads_to_units(heads, ds.name), session.meta.model_id, name=f"{name}-{label}", default_direction=ds.name,
                      direction_layer=direction_layer)
         rpath = session.store.heads_dir(session.meta.model_id) / f"{name}.alloc-{label}.yaml"
+        lpath = None
+        if st.builder.proj_mode != "plain" or st.builder.subspace_rank > 1:
+            from .headproj import export_proj_lora
+            lpath = session.store.heads_dir(session.meta.model_id) / f"{name}.alloc-{label}.lora.gguf"
+            export_proj_lora(session.weights, rec, lpath, session.direction_set,
+                             correction=st.builder.correction, builder=st.builder)
+            rec.proj_lora = str(lpath)
         rec.save(rpath)
         ss = [p.s for p in heads]
         bm = float(got["B"]["values"][S].mean())
@@ -824,6 +1104,7 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
                 "effect": pt["effect"], "feasible": pt["feasible"],
                 "closed": (base_a - float(va.mean())) / (base_a - target) if abs(base_a - target) > 1e-9 else None,
                 "b_drift_par": par, "b_drift_orth": orth, "recipe": str(rpath),
+                **({"lora": str(lpath)} if lpath is not None else {}),
                 "by_layer": {str(L): {"A": float(got["A"]["values"][L].mean()), "B": float(got["B"]["values"][L].mean()),
                                       "b_orth": drift(st.base["B_resid"][L], gb["B"]["resid"][L], st.scorer.r[L])[1]}
                              for L in st.score_layers}}
@@ -892,7 +1173,10 @@ def allocate_units(session, st, verified: list[dict], *, target: float, n_units=
     out = {"name": name, "direction": ds.name, "contrast_sha": st.cs.sha, "score_layer": S, "score_layers": st.score_layers,
            "max_examples": max_examples, "drift_max": drift_max, "b_move_max": b_move_max, "target": float(target),
            "positions": st.scorer.positions, "subset": st.scorer.subset, "direction_layer": direction_layer,
-           "method": "unit1", "strength": strength, "hard": int(hard), "s_max": s_max, "remain_threshold": thr,
+           "method": "unit1", "strength": strength, "alloc_mode": alloc_mode,
+           "proj_mode": getattr(st.builder, "proj_mode", "plain"),
+           "subspace_rank": int(getattr(st.builder, "subspace_rank", 1)),
+           "hard": int(hard), "s_max": s_max, "remain_threshold": thr,
            "n_a": len(a_all), "n_b": len(st.b_idx), "questions": question_values(st.scorer, st.base["A"], S),
            "base_a_mean": base_a, "base_b_mean": float(st.base["B"][S].mean()), "gap": sc.gap,
            "base_by_layer": {str(L): {"A": float(st.base["A"][L].mean()), "B": float(b_base[L].mean())} for L in st.score_layers},

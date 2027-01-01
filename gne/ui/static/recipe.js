@@ -240,6 +240,8 @@ export class Recipe {
     // 射影(proj)と ablate の補正(v0.9.0): "postnorm"(補正つき、既定)/ "none"(補正なし = v0.8.x と同じ計算)/
     // "unrecorded"(記録の無い古いレシピを読み込んだ。補正つきで当て、そのことを知らせ続ける)
     this.projCorrection = "postnorm";
+    this.projLora = null;              // CHiPS v2 の b_orth / 多階数 .lora.gguf のパス(あれば LoRA を組み直さずそのまま使う)
+    this.projLoraScale = 1;            // projLora に掛ける全体の倍率(applyScale に追従)
     this.sampling = null;              // このレシピを試すときのサンプリング { temperature, top_k, top_p, min_p, presence_penalty } か null
     this.skipped = 0;                  // 読み込んだレシピのうち UI では扱えないユニット(ニューロンの gain、ヘッドの query など)の数。
                                        // ヘッドの query(CHANGE-04 E)は L:Hh の文字列の形が無く、送り返せないので外す
@@ -251,6 +253,8 @@ export class Recipe {
         this.defaultDirection = d.default_direction || null; this.defaultKey = d.default_key || null;
         this.loopEdits = d.loop_edits === "per_visit" ? "per_visit" : null;
         this.projCorrection = ["postnorm", "none", "unrecorded"].includes(d.proj_correction) ? d.proj_correction : "postnorm";
+        this.projLora = d.proj_lora || null;
+        this.projLoraScale = (this.projLora && Number.isFinite(+d.proj_lora_scale) && +d.proj_lora_scale !== 0) ? +d.proj_lora_scale : 1;
       }
     } catch { /* 下書きが読めなくても空から始める */ }
   }
@@ -261,10 +265,13 @@ export class Recipe {
       localStorage.setItem(this.key, JSON.stringify({ name: this.name, units: this.units, ablate: this.ablate, sampling: this.sampling,
                                                       direction_layer: this.directionLayer, default_direction: this.defaultDirection,
                                                       default_key: this.defaultKey, loop_edits: this.loopEdits,
-                                                      proj_correction: this.projCorrection }));
+                                                      proj_correction: this.projCorrection,
+                                                      proj_lora: this.projLora, proj_lora_scale: this.projLoraScale }));
     } catch { /* 置けなくても使える */ }
     if (notify) this.onChange(this);
   }
+  _detachProjLora() { this.projLora = null; this.projLoraScale = 1; }
+  clearProjLora() { if (!this.projLora) return; this._detachProjLora(); this._save(); }
   // 名前の欄は打つたびに入れる(欄から出る前に描き直しても、入れかけの名前が消えないように)
   setName(name) { this.name = name; this._save(false); }
 
@@ -272,16 +279,18 @@ export class Recipe {
   // ablate を倍率 s で(− の列は s < 0 = その方向を強める)。無ければ undefined
   ablateAt(s = 1) { return this.ablate ? { ...this.ablate, scale: +(this.ablate.scale * s).toFixed(4) } : undefined; }
   setAblate(a) { this.ablate = a && a.direction ? a : null; this._save(); }
-  setProjCorrection(v) { this.projCorrection = ["postnorm", "none"].includes(v) ? v : "postnorm"; this._save(); }
+  setProjCorrection(v) { this.projCorrection = ["postnorm", "none"].includes(v) ? v : "postnorm"; this._detachProjLora(); this._save(); }
   // 倍率 s をユニットの強さに掛け込み、全体の倍率を 1 に戻せるようにする(scaleUnit・ablateAt と同じ式なので、反映の後の specs(1)・
   // ablateAt(1) は反映の前の specs(s)・ablateAt(s) と同じ)。名前は倍率が分かる語尾の案にする(保存はしない)。
   // 戻り値は取り消し用の元の状態(undoScale に渡す)。s が 0 か数でなければ何もしない(全部のユニットが無介入になるので)
   applyScale(s) {
     s = +s;
     if (!Number.isFinite(s) || s === 0 || !this.units.length && !this.ablate) return null;
-    const prev = { units: this.units.map((u) => ({ ...u })), ablate: this.ablate ? { ...this.ablate } : null, name: this.name, scale: s };
+    const prev = { units: this.units.map((u) => ({ ...u })), ablate: this.ablate ? { ...this.ablate } : null, name: this.name, scale: s,
+                   proj_lora: this.projLora, proj_lora_scale: this.projLoraScale };
     this.units = this.units.map((u) => { const x = scaleUnit(u, s); if (x === u) return u; const y = { ...x }; delete y.sDefault; return y; });
     if (this.ablate) this.ablate = this.ablateAt(s);
+    if (this.projLora) this.projLoraScale = +(this.projLoraScale * s).toFixed(4);
     this.name = scaledName(this.name, s);
     this._save();
     return prev;
@@ -291,6 +300,8 @@ export class Recipe {
     this.units = prev.units.map((u) => ({ ...u }));
     this.ablate = prev.ablate ? { ...prev.ablate } : null;
     this.name = prev.name;
+    this.projLora = prev.proj_lora || null;
+    this.projLoraScale = (this.projLora && Number.isFinite(+prev.proj_lora_scale) && +prev.proj_lora_scale !== 0) ? +prev.proj_lora_scale : 1;
     this._save();
   }
   setSampling(sp) { this.sampling = sp ? { ...sp } : null; this._save(); }
@@ -315,6 +326,7 @@ export class Recipe {
         && (isNwMap(q) ? isNwMap(u) && u.direction === q.direction : used(u).some((j) => mine.has(j)))));
       this.units.push(nwRowOf(q));
     }
+    this._detachProjLora();
     this._sort();
     this._save();
   }
@@ -329,6 +341,7 @@ export class Recipe {
     if (u) u.alpha = +q.alpha;
     else this.units.push({ layer: +q.layer, kind: q.kind, ...(q.kind === "expert" ? { expert: +q.expert } : {}), mode: "keyed",
                            alpha: +q.alpha, direction: q.direction || null, key: q.key || null });
+    this._detachProjLora();
     this._sort();
     this._save();
   }
@@ -339,6 +352,7 @@ export class Recipe {
     Object.assign(u, patch);
     if (u.kind !== "expert") delete u.expert;
     else if (!Number.isInteger(u.expert)) u.expert = 0;
+    this._detachProjLora();
     this._sort();
     this._save();
   }
@@ -358,12 +372,13 @@ export class Recipe {
   addProj(L, h, s, direction) {
     const u = this.hasProj(L, h, direction);
     if (u) u.s = s; else this.units.push({ layer: L, kind: "head", mode: "proj", head: h, s, direction });
+    this._detachProjLora();
     this._sort();
     this._save();
   }
   removeProj(L, h, dir = undefined) { const u = this.hasProj(L, h, dir); if (u) this.remove(this.units.indexOf(u)); }
-  setProjDir(i, dir) { if (isProj(this.units[i])) { this.units[i].direction = dir; this._save(); } }
-  setDirectionLayer(v) { this.directionLayer = v === "base" ? "base" : "own"; this._save(); }
+  setProjDir(i, dir) { if (isProj(this.units[i])) { this.units[i].direction = dir; this._detachProjLora(); this._save(); } }
+  setDirectionLayer(v) { this.directionLayer = v === "base" ? "base" : "own"; this._detachProjLora(); this._save(); }
   // 同じユニット(unitId)の行(v0.10.1)。無ければ undefined
   findUnit(q) { const k = unitId(q, this.defaultDirection, this.defaultKey); return this.units.find((u) => unitId(u, this.defaultDirection, this.defaultKey) === k); }
   // 同じ部品(方向を問わない)の行
@@ -375,6 +390,7 @@ export class Recipe {
     if (q.sDefault) row.sDefault = q.sDefault;      // 強さ 1 で足した印(どの組にも無い noset / 強さを省いた omitted)。強さを変えると消える
     if (u && !replace) return "exists";
     if (u) this.units[this.units.indexOf(u)] = row; else this.units.push(row);
+    this._detachProjLora();
     this._sort();
     this._save();
     return u ? "replaced" : "added";
@@ -388,7 +404,7 @@ export class Recipe {
       this.units.push(row);
       added += 1;
     }
-    if (added) { this._sort(); this._save(); }
+    if (added) { this._detachProjLora(); this._sort(); this._save(); }
     return { added, had };
   }
   removeUnit(q) { const u = this.findUnit(rowOf(q, this.defaultDirection, this.defaultKey)); if (u) this.remove(this.units.indexOf(u)); return !!u; }
@@ -397,9 +413,9 @@ export class Recipe {
   // 同じ層・同じ行列(ヘッドと層の注意全体 / ニューロンと層の MLP 全体)の射影の方向の種類の数 = LoRA の階数
   projRank(L, neuron = false) { return new Set(this.projs().filter((u) => u.layer === L && (isProjN(u) || u.kind === "ffn") === neuron).map((u) => u.direction || "")).size; }
   // 射影のユニットの組(gne heads allocate の組など、"L:Hh:sS@NAME" の並び)でレシピを置き換える。読めないものは外して数える
-  loadProj(name, specs, defaultDirection = null) {
+  loadProj(name, specs, defaultDirection = null, projLora = null) {
     const us = specs.map((x) => parseProj(x, defaultDirection));
-    this.load(name, us.filter(Boolean), null, null);
+    this.load(name, us.filter(Boolean), null, null, "own", projLora ? { proj_lora: projLora, proj_lora_scale: 1 } : {});
     this.skipped = us.filter((u) => !u).length;
     this._save();
   }
@@ -414,6 +430,7 @@ export class Recipe {
     if (u) u[f] = v;
     else this.units.push({ layer: q.layer, kind: q.kind, ...(q.kind !== "shared" ? { expert: q.expert } : {}),
                            ...(q.kind !== "expert" ? { neuron: q.neuron } : {}), mode: q.mode || "add", [f]: v });
+    this._detachProjLora();
     this._sort();
     this._save();
   }
@@ -423,22 +440,25 @@ export class Recipe {
   add(L, n, dose) {
     const u = this.has(L, n);
     if (u) u.dose = dose; else this.units.push({ layer: L, neuron: n, dose });
+    this._detachProjLora();
     this._sort();
     this._save();
   }
   addHead(L, h, k) {
     const u = this.hasHead(L, h);
     if (u) u.k = k; else this.units.push({ layer: L, kind: "head", head: h, k });
+    this._detachProjLora();
     this._sort();
     this._save();
   }
   removeHead(L, h) { const u = this.hasHead(L, h); if (u) this.remove(this.units.indexOf(u)); }
   // 行 i の値(ニューロン・方向・route は dose、ヘッドと gain は倍率 k)
-  set(i, v) { const u = this.units[i]; delete u.sDefault; if (isKeyed(u) || isNw(u)) u.alpha = v; else if (isProj(u)) u.s = v; else if (isGain(u)) u.k = v; else u.dose = v; this._save(); }
-  remove(i) { this.units.splice(i, 1); this._save(); }
+  set(i, v) { const u = this.units[i]; delete u.sDefault; if (isKeyed(u) || isNw(u)) u.alpha = v; else if (isProj(u)) u.s = v; else if (isGain(u)) u.k = v; else u.dose = v; this._detachProjLora(); this._save(); }
+  remove(i) { this.units.splice(i, 1); this._detachProjLora(); this._save(); }
   clear() {
     this.units = []; this.name = ""; this.ablate = null; this.sampling = null; this.skipped = 0; this.directionLayer = "own";
-    this.defaultDirection = null; this.defaultKey = null; this.loopEdits = null; this.projCorrection = "postnorm"; this._save();
+    this.defaultDirection = null; this.defaultKey = null; this.loopEdits = null; this.projCorrection = "postnorm";
+    this._detachProjLora(); this._save();
   }
   // directionLayer: 保存したレシピの direction_layer(proj・keyed のユニットに当てる方向の層、CHANGE-06)。
   // defaults: { default_direction, default_key }(keyed の省いた方向・鍵、CHANGE-07)。/api/recipes が既定で埋めた行
@@ -457,6 +477,9 @@ export class Recipe {
     this.loopEdits = defaults && defaults.loop_edits === "per_visit" ? "per_visit" : null;
     const pc = defaults && defaults.proj_correction;          // 保存したレシピの記録(無い古いレシピは "unrecorded")
     this.projCorrection = ["postnorm", "none", "unrecorded"].includes(pc) ? pc : "postnorm";
+    this.projLora = (defaults && defaults.proj_lora) || null;
+    const pls = defaults && defaults.proj_lora_scale;
+    this.projLoraScale = (this.projLora && Number.isFinite(+pls) && +pls !== 0) ? +pls : 1;
     this._save();
   }
 }
@@ -595,6 +618,7 @@ export class RecipePanel {
       <div class="list-tools"><input id="rc-name" placeholder="${t("レシピ名(英数字・_・-)")}" value="${esc(r.name)}" spellcheck="false">
         <button class="small" id="rc-save" title="${t("保存先の recipes フォルダに保存(既定は ~/.gne/recipes、--root を指定していればその下)")}">${t("保存")}</button></div>
       <div class="list-tools"><select id="rc-load">${this.savedOptions()}</select></div>
+      ${this.projLoraHTML()}
       ${r.units.length ? `<table class="rc mono"><tbody>${rows}</tbody></table>`
         : `<p class="muted note">${t("ユニットがありません。どの画面の「レシピに足す」でも、ここに入ります。")}</p>`}
       ${r.skipped ? `<p class="muted note">${t("UI では扱えないユニット(ニューロンの gain・ヘッドの query・ランダム方向など){n} 個を外しました", { n: r.skipped })}</p>` : ""}
@@ -641,14 +665,19 @@ export class RecipePanel {
       if (!x) return;
       if (!(await askReplace(r, x.name))) { ev.target.value = ""; return; }      // いまのレシピが空でなければ確かめる(やめたら選択を戻す)
       r.load(x.name, x.units, x.ablate, x.sampling, x.direction_layer, { default_direction: x.default_direction, default_key: x.default_key,
-                                                                         loop_edits: x.loop_edits, proj_correction: x.proj_correction });
+                                                                         loop_edits: x.loop_edits, proj_correction: x.proj_correction,
+                                                                         proj_lora: x.proj_lora, proj_lora_scale: x.proj_lora_scale });
       this.onReplaced();
     });
+    const pld = $("#rc-pl-detach");
+    if (pld) pld.addEventListener("click", () => { r.clearProjLora(); this.render(); });
     for (const el of this.root.querySelectorAll("input[data-i]")) {
       el.addEventListener("input", (ev) => {
         const i = +ev.target.dataset.i, v = +ev.target.value;
         if (!Number.isFinite(v)) return;
         r.set(i, v);
+        const v2b = this.root.querySelector(".rc-v2lora");
+        if (v2b) v2b.remove();
         const tr = this.root.querySelector(`tr[data-i="${i}"]`);
         const sd = tr.querySelector(".rc-sdef");              // 強さ 1 で足した印は、強さを変えたら消す
         if (sd) sd.remove();
@@ -733,6 +762,15 @@ export class RecipePanel {
         <div class="sl"><span class="muted">${PROJ.min}</span><input type="range" class="dose" min="${PROJ.min}" max="${PROJ.max}" step="${PROJ.step}" value="${u.s}" data-i="${i}" style="background:${projBG(u.s)}"><span class="muted">${PROJ.max}</span>
           <input type="number" min="-300" max="300" step="${PROJ.step}" value="${+(+u.s).toFixed(3)}" data-i="${i}" class="num" title="${t("値を直接入れる")}"></div>
         ${u.sDefault ? `<div class="note pp-warn rc-sdef">${esc(weakNote(u.sDefault))}</div>` : ""}</td></tr>`;
+  }
+
+  projLoraHTML() {
+    const r = this.r;
+    if (!r.projLora) return "";
+    const base = r.projLora.split(/[\\/]/).pop();
+    return `<div class="note rc-v2lora" title="${esc(r.projLora)}"><span class="badge rankk">CHiPS v2 LoRA</span> <span class="mono">${esc(base)}</span> (×${fmt(r.projLoraScale, 2)})
+      <button type="button" class="small quiet" id="rc-pl-detach" title="${t("紐付けを外して、下のユニット一覧から通常の rank-1 LoRA を組み直す形に戻します")}">${t("紐付けを外す")}</button>
+      <div class="muted">${t("チャット・eval・書き出し(LoRA・マージ)で、この b_orth / 多階数 LoRA をそのまま使います。全体の倍率反映には追従し、個別ユニットを編集すると自動で外れます。")}</div></div>`;
   }
 
   // 方向の層(own / base)の選択と、射影の説明(proj があるとき)
@@ -1021,6 +1059,7 @@ export class RecipePanel {
                                                                    ...(kd && this.r.defaultDirection ? { default_direction: this.r.defaultDirection } : {}),
                                                                    ...(kd && this.r.defaultKey ? { default_key: this.r.defaultKey } : {}),
                                                                    ...(this.r.loopEdits ? { loop_edits: this.r.loopEdits } : {}),
+                                                                   ...(this.r.projLora ? { proj_lora: this.r.projLora, proj_lora_scale: this.r.projLoraScale } : {}),
                                                                    proj_correction: this.r.projCorrection });
       if (this.r.projCorrection === "unrecorded") this.r.projCorrection = "postnorm";   // 記録の無い古いレシピは「補正つき」で記録された
       this.r._save();
@@ -1132,6 +1171,7 @@ export class RecipePanel {
       <div class="rc-lx-row"><label title="${t("gne が書く記録(gne.* のメタデータ: レシピ・ヘッド・強さ・方向のキー、名前の印、横の .headproj.json)を入れない。人に渡すファイル用。書いたあと、メタデータに手元のパスが残っていないかも確かめる")}"><input type="checkbox" id="lx-strip"${f.strip ? " checked" : ""}> ${t("gne の記録(メタデータ)を入れない(人に渡す用)")}</label></div>
       ${bake ? "" : `<div class="rc-lx-row"><span class="muted" title="${t("LoRA のファイルの中の名前の欄(general.name)。空なら「元のモデルの名前 gain レシピの名前」、記録を入れないときは adapter")}">${t("名前の欄")}</span>
         <input id="lx-adname" size="26" value="${esc(f.adapterName)}" placeholder="${f.strip ? "adapter" : ""}" spellcheck="false"></div>`}
+      ${r.projLora ? `<div class="rc-lx-row"><span class="muted note"><span class="badge rankk">CHiPS v2 LoRA</span> ${esc(r.projLora.split(/[\\/]/).pop())} (×${fmt(r.projLoraScale, 2)}) — ${t("紐付けた b_orth / 多階数 LoRA を使って書き出し・マージします")}</span></div>` : ""}
       <div class="rc-lx-row"><button class="main" id="lx-go">${t(bake ? "マージする" : "LoRA を書き出す")}</button>${bake && (this.inkling() || this.hadamard())
         ? ` <button class="small" id="lx-dry" title="${t("書かずに計算だけする: 型を変えるテンソルとその理由、元の大きさのまま書くテンソル、ファイルの増え方")}">${t("予定を計算する(書かない)")}</button>` : ""}
         <span class="muted note">${nk ? t("名前は上のレシピの名前(空なら headproj)。LoRA に入るユニット {n} 個(ヘッド {h}・キーつきの書き込み {k})", { n, h: n - nk, k: nk })
@@ -1187,6 +1227,7 @@ export class RecipePanel {
     const all = r.specs();                                  // keyed の省いた方向・鍵はレシピの既定で埋める
     const units = [...r.heads(), ...r.projs(), ...r.keyed()].map((u) => all[r.units.indexOf(u)]);
     const p = { units, name, bake: f.bake, file_stem: stem, overwrite, proj_correction: r.projCorrection };
+    if (r.projLora) { p.proj_lora = r.projLora; p.proj_lora_scale = r.projLoraScale; }
     if (f.strip) p.strip_meta = true;
     if (!f.bake && f.adapterName.trim()) p.adapter_name = f.adapterName.trim();
     if ((r.projs().length || r.keyed().length) && r.directionLayer && r.directionLayer !== "own") p.direction_layer = r.directionLayer;

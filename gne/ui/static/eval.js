@@ -220,7 +220,8 @@ export class EvalView {
     if (!doses.length) return;
     const sent = this.sent;
     const p = sent ? { recipe: sent.recipe, doses, when: this.$("#evx-when").value }
-      : { units: this.recipe.specs(), doses, when: this.$("#evx-when").value, proj_correction: this.recipe.projCorrection };   // 射影の補正(v0.9.0)
+      : { units: this.recipe.specs(), doses, when: this.$("#evx-when").value, proj_correction: this.recipe.projCorrection,
+          ...(this.recipe.projLora ? { proj_lora: this.recipe.projLora, proj_lora_scale: this.recipe.projLoraScale } : {}) };   // 射影の補正(v0.9.0) + CHiPS v2 LoRA
     const nc = Math.max(0, Math.floor(+this.$("#evx-rc-n").value || 0));
     if (nc) p.random_controls = nc;
     const react = this.$("#evx-react").value.trim(), hc = Math.max(0, Math.floor(+this.$("#evx-hc-n").value || 0));

@@ -498,6 +498,8 @@ table.dv-ex th:first-child { text-align: left; }
 .pp-warn { color: var(--warn); }
 .rc-spread-warn { color: var(--warn); }
 .rc-pc-warn { color: var(--warn); }
+.rc-v2lora { padding: var(--sp-2) var(--sp-3); margin: var(--sp-2) 0; border-left: 2px solid var(--plus-line); background: color-mix(in srgb, var(--panel-2) 70%, transparent); }
+.rc-v2lora button { margin-left: var(--sp-2); }
 #pp-status.err, #pp-check .err { color: var(--ng); }
 table.pp-past tbody tr.on td { background: var(--row-on); }
 .pp-res { border-top: 1px solid var(--line-soft); margin-top: var(--sp-6); padding-top: var(--sp-2); }

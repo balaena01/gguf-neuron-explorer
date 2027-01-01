@@ -207,18 +207,29 @@ class Recipe:
     # 思考のあるモデル(<think> の形のテンプレート)で、このレシピを作ったときの描き方 {"on": bool, "effort": 名前か None}。
     # None = 記録なし(前の版のレシピ、思考の切り替えの無いモデル)。保存するときは、作った段の描き方(think.recording)を書く
     thinking: dict | None = None
+    # CHiPS v2 (b_orth / subspace_rank > 1) で生成した事前計算済み LoRA ファイルへの参照と倍率。
+    # None なら従来どおり units から通常の rank-1 射影 LoRA を組み立てる(完全互換)。
+    proj_lora: str | None = None
+    proj_lora_scale: float = 1.0
 
     @classmethod
     def load(cls, path: str | Path) -> Recipe:
         d = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        return cls.from_dict(d, fallback_name=Path(path).stem)
+
+    @classmethod
+    def from_dict(cls, d: dict, *, fallback_name: str | None = None) -> Recipe:
+        """保存用の YAML と同じ項目をメモリから検査して読み込む。"""
         units = [_unit_from_yaml(u) for u in d.get("units", [])]
-        r = cls(units, d.get("model_id"), d.get("dose_unit", "rel"), d.get("name") or Path(path).stem, d.get("when") or "all",
+        r = cls(units, d.get("model_id"), d.get("dose_unit", "rel"), d.get("name") or fallback_name, d.get("when") or "all",
                 AblateSpec.from_dict(d.get("ablate")), d.get("sampling") or None, d.get("default_direction") or None,
                 str(d.get("direction_layer") or "own"),
                 None if d.get("default_key") in (None, "") else str(d["default_key"]),
                 str(d.get("loop_edits") or "shared"), d.get("loop_visits") or None,
                 None if d.get("proj_correction") in (None, "") else str(d["proj_correction"]),
-                dict(d["thinking"]) if isinstance(d.get("thinking"), dict) else None)
+                dict(d["thinking"]) if isinstance(d.get("thinking"), dict) else None,
+                None if d.get("proj_lora") in (None, "") else str(d["proj_lora"]),
+                float(d.get("proj_lora_scale", 1.0)))
         r.validate()
         return r
 
@@ -233,6 +244,8 @@ class Recipe:
              **self._loop_fields(save=True),
              "proj_correction": self.proj_correction or "postnorm",
              **self._think_field(),
+             **({"proj_lora": str(self.proj_lora)} if self.proj_lora else {}),
+             **({"proj_lora_scale": float(self.proj_lora_scale)} if self.proj_lora and abs(float(self.proj_lora_scale) - 1.0) > 1e-9 else {}),
              "units": [_unit_yaml(u) for u in self.units]}
         write_yaml(path, d, code="BAD_RECIPE")           # 読み戻して同じ文字になるか確かめてから書く(U+0085 なども)
 
@@ -248,7 +261,9 @@ class Recipe:
                 **({"default_key": self.default_key} if self.default_key else {}),
                 **self._loop_fields(),
                 **({"proj_correction": self.proj_correction} if self.proj_correction else {}),
-                **({"thinking": dict(self.thinking)} if self.thinking else {})}
+                **({"thinking": dict(self.thinking)} if self.thinking else {}),
+                **({"proj_lora": str(self.proj_lora)} if self.proj_lora else {}),
+                **({"proj_lora_scale": float(self.proj_lora_scale)} if self.proj_lora else {})}
 
     def _think_field(self) -> dict:
         """保存する思考の記録: レシピの記録か、いま作っている段の描き方(engine.thinking の中、思考の切り替えのあるモデルだけ)。"""
@@ -269,7 +284,8 @@ class Recipe:
         kw = {"model_id": self.model_id, "dose_unit": self.dose_unit, "name": self.name, "when": self.when,
               "ablate": self.ablate, "sampling": self.sampling, "default_direction": self.default_direction,
               "direction_layer": self.direction_layer, "default_key": self.default_key, "loop_edits": self.loop_edits,
-              "loop_visits": self.loop_visits, "proj_correction": self.proj_correction, "thinking": self.thinking}
+              "loop_visits": self.loop_visits, "proj_correction": self.proj_correction, "thinking": self.thinking,
+              "proj_lora": self.proj_lora, "proj_lora_scale": self.proj_lora_scale}
         kw.update(over)
         return Recipe(list(units), **kw)
 
@@ -282,7 +298,8 @@ class Recipe:
                            k=None if u.k is None else (u.k * k if u.mode in ("query", "proj", "keyed", "nw") else 1 + (u.k - 1) * k))
         return self.like([one(u) for u in self.units],
                          ablate=None if self.ablate is None else AblateSpec(self.ablate.direction, self.ablate.scale * k,
-                                                                            self.ablate.layers, self.ablate.from_layer))
+                                                                            self.ablate.layers, self.ablate.from_layer),
+                         proj_lora_scale=float(self.proj_lora_scale) * float(k))
 
     @property
     def add_units(self) -> list[Unit]:

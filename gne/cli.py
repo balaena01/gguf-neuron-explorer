@@ -3301,6 +3301,18 @@ def heads_pipeline(c: Common, holder: dict,
                    thinking: Optional[bool] = typer.Option(None, "--thinking/--no-thinking", help="思考あり / なしで描く(<think> の形のモデル。省くとモデルの既定: チャットテンプレートが既定で思考する形(Qwen3.x・Bonsai 2.5)なら思考あり、それ以外は思考なし)"
                                                            "。思考ありでは測る位置(score_positions)の既定も方向の位置にそろえる"),
                    reasoning_effort: Optional[str] = typer.Option(None, "--reasoning-effort", help="思考の量(チャットテンプレートの reasoning_effort。Bonsai 2.5 は xhigh / medium / low。省くとテンプレートの既定)"),
+                   chips_v2: bool = typer.Option(False, "--chips-v2", help="--rank writes: 学習なし改善プリセットを有効化(proj_mode=b_orth, subspace_rank=2, protect_think, score_mode=sn, balanced_kinds, indirect_screen, alloc_mode=omp, post_norm_writes, unit_kinds=heads,layer_mlp)。個別に指定したオプションはそちらが優先。省くと旧手法(既定)"),
+                   proj_mode: Optional[str] = typer.Option(None, "--proj-mode", help="--rank writes: 射影方式。plain(旧既定: v(v^T W))/ b_orth(B 側直交 Ridge 射影: B 側入力で壊しにくい)"),
+                   b_orth_ridge: Optional[float] = typer.Option(None, "--b-orth-ridge", help="--proj-mode b_orth の Ridge 正則化 λ(既定 10.0。0 で plain と一致)"),
+                   subspace_rank: Optional[int] = typer.Option(None, "--subspace-rank", help="--rank writes: 射影部分空間のランク(既定 1=単一方向。2 以上で r_1 に直交する副方向も同時消去)"),
+                   subspace_scale: Optional[float] = typer.Option(None, "--subspace-scale", help="--subspace-rank >= 2 の副方向の消去倍率(既定 0.7)"),
+                   protect_think: Optional[bool] = typer.Option(None, "--protect-think/--no-protect-think", help="思考ありのとき </think> 直前の活性を B 側保護空間(b_orth)へ追加する(追加 prefill なし)"),
+                   score_mode: Optional[str] = typer.Option(None, "--score-mode", help="--rank writes: 候補の順位スコア。raw(旧既定: a_sel-b_sel)/ sn(B 側分散+二乗平均で割った S/N 比)"),
+                   balanced_kinds: Optional[bool] = typer.Option(None, "--balanced-kinds/--no-balanced-kinds", help="--rank writes: 検証候補を部品種別(attn/linear/neuron/layer_mlp 等)ごとに最低枠を確保して選ぶ"),
+                   indirect_screen: Optional[bool] = typer.Option(None, "--indirect-screen/--no-indirect-screen", help="--rank writes: 直接書き込みに載りにくい上流トリガー層を層×種別 s=1 因果で事前スクリーニングして候補へ追加"),
+                   indirect_layers: Optional[int] = typer.Option(None, "--indirect-layers", help="--indirect-screen で展開する上位層の数(既定 3)"),
+                   alloc_mode: Optional[str] = typer.Option(None, "--alloc-mode", help="--rank writes: 部品の選び順。static(旧既定: 検証効果の固定順)/ omp(残存ハード例ごとに動的再順位)"),
+                   post_norm_writes: Optional[bool] = typer.Option(None, "--post-norm-writes/--no-post-norm-writes", help="--rank writes: post-norm 層でも RMS-Jacobian 補正で書き込みスコアを有効化する"),
                    yes: bool = _YES):
     """対照集合から、方向づくり → 基準層 → 候補づくり → 強さの配分 を 1 回で回す。候補づくりと配分は 2 通り:
     --rank writes(既定): 全部の部品(注意ヘッド・線形注意のヘッド、--unit-kinds all で MLP のニューロンも)を方向への書き込みの量で
@@ -3315,7 +3327,11 @@ def heads_pipeline(c: Common, holder: dict,
             "rank": rank, "unit_kinds": unit_kinds, "verify_top": verify_top, "verify_sample": verify_sample, "verify_mode": verify_mode,
             "n_units": _ints(n_units), "check_replies": check_replies, "check_tokens": check_tokens,
             "holdout": True if holdout else None, "loop_direction": loop_direction, "strength": strength,
-            "from_direction": from_direction, "thinking": thinking, "reasoning_effort": reasoning_effort}
+            "from_direction": from_direction, "thinking": thinking, "reasoning_effort": reasoning_effort,
+            "chips_v2": True if chips_v2 else None, "proj_mode": proj_mode, "b_orth_ridge": b_orth_ridge,
+            "subspace_rank": subspace_rank, "subspace_scale": subspace_scale, "protect_think": protect_think,
+            "score_mode": score_mode, "balanced_kinds": balanced_kinds, "indirect_screen": indirect_screen,
+            "indirect_layers": indirect_layers, "alloc_mode": alloc_mode, "post_norm_writes": post_norm_writes}
     if include_before:
         if s.weights.inkling is None:
             raise GneError("BAD_ARGS", "--include-before は Inkling 2 だけの設定です")
@@ -3372,7 +3388,8 @@ def heads_pipeline(c: Common, holder: dict,
         lines.append(f"回ごとの効き目: gne heads visits --name {d['name']}(2 回目の層に別の名前がある llama.cpp が要る。"
                      + ("この llama.cpp で使える)" if s.engine.loop_runtime_names() else "この llama.cpp では使えない。third_party/sensenova-loop の、使っている改造版のフォルダのパッチ 0002)"))
     if d["recommended"]:
-        lines.append(f"レシピ: {d['recommended']['recipe']}。確かめる: gne eval --recipe {d['recommended']['recipe']} --random-controls 16")
+        lora_s = f" / LoRA: {d['recommended']['lora']}" if d["recommended"].get("lora") else ""
+        lines.append(f"レシピ: {d['recommended']['recipe']}{lora_s}。確かめる: gne eval --recipe {d['recommended']['recipe']} --random-controls 16")
     return d, "\n".join(lines), 0
 
 
@@ -3561,9 +3578,28 @@ def _pipeline_writes_lines(d: dict) -> list[str]:
     """heads pipeline --rank writes の表示。"""
     wr, ve, al = d["writes"], d["verify"], d["allocate"]
     ts = wr.get("totals_share") or {}
+    st_ = d.get("settings") or {}
+    v2_tags = []
+    if st_.get("proj_mode", "plain") != "plain":
+        v2_tags.append(f"proj={st_['proj_mode']}(λ={st_.get('b_orth_ridge', 10.0):g})")
+    if int(st_.get("subspace_rank") or 1) > 1:
+        v2_tags.append(f"rank={st_['subspace_rank']}")
+    if st_.get("protect_think"):
+        v2_tags.append(f"protect_think({wr.get('n_think_protect', 0)})")
+    if st_.get("score_mode", "raw") != "raw":
+        v2_tags.append(f"score={st_['score_mode']}")
+    if st_.get("balanced_kinds"):
+        v2_tags.append("balanced_kinds")
+    if d.get("indirect"):
+        v2_tags.append(f"indirect(+{d['indirect'].get('n_added', 0)})")
+    if st_.get("alloc_mode", "static") != "static":
+        v2_tags.append(f"alloc={st_['alloc_mode']}")
+    if st_.get("post_norm_writes"):
+        v2_tags.append("post_norm_writes")
     lines = [f"{d['path']}({d['n_prompts']} 問、{d['seconds']:.0f} 秒)",
              "選び方: 全部の部品を書き込みの量で並べる(--rank writes、既定。部品 "
              + "・".join(KIND_JA.get(k, k) for k in wr["kinds"])
+             + (f" / 拡張: {', '.join(v2_tags)}" if v2_tags else "")
              + "。v0.7.0 までの選び方は --rank causal)",
              f"1. 方向 {d['name']}({d['direction']['positions']}{_think_text(d)}、{d['direction']['seconds']:.0f} 秒)" + _from_dir_text(d),
              f"2. 基準層 L{d['score']['base_layer']}(cohen_d 最大)",
@@ -3653,7 +3689,8 @@ def _pipeline_writes_lines(d: dict) -> list[str]:
         lines.append("使わなかった設定(--rank causal だけで使う): " + ", ".join(d["unused_settings"]) + "。組の部品の数は --n-units")
     lines.append("弱点: 順位づけは直接の書き込みだけを見る。後ろの層の書き手を動かしているだけの部品は、点数に出ない")
     if d["recommended"]:
-        lines.append(f"レシピ: {d['recommended']['recipe']}。確かめる: gne eval --recipe {d['recommended']['recipe']} --random-controls 16")
+        lora_s = f" / LoRA: {d['recommended']['lora']}" if d["recommended"].get("lora") else ""
+        lines.append(f"レシピ: {d['recommended']['recipe']}{lora_s}。確かめる: gne eval --recipe {d['recommended']['recipe']} --random-controls 16")
     return lines
 
 
@@ -3673,6 +3710,14 @@ def heads_writes(c: Common, holder: dict,
                  out_name: Optional[str] = typer.Option(None, "--out-name", help="保存名(既定は方向の名前)"),
                  loop_direction: str = typer.Option("first", "--loop-direction", help="重みを 2 回使うモデル: ループの中の部品を 1 回目の段(first)か 2 回目の段(second)の方向で測る"),
                  save_q: bool = typer.Option(False, "--save-q", help="質問ごと・層ごとの更新を <名前>.writes_q.npz に保存する(gne heads geometry の質問に沿った分解とラベル入れ替えの基準に使う。Qwen3.5-4B・各側 16 問で約 10 MB)"),
+                 score_mode: str = typer.Option("raw", "--score-mode", help="順位スコア: raw(旧既定: a_sel-b_sel)/ sn(B 側分散+二乗平均で割った S/N 比)"),
+                 post_norm_writes: bool = typer.Option(False, "--post-norm-writes/--no-post-norm-writes", help="post-norm 層でも RMS-Jacobian 補正で書き込みスコアを有効化する"),
+                 balanced_kinds: bool = typer.Option(False, "--balanced-kinds/--no-balanced-kinds", help="検証候補を部品種別ごとに最低枠を確保して選ぶ"),
+                 proj_mode: str = typer.Option("plain", "--proj-mode", help="確かめ時の射影方式: plain(旧既定)/ b_orth(B 側直交 Ridge 射影)"),
+                 b_orth_ridge: float = typer.Option(10.0, "--b-orth-ridge", help="--proj-mode b_orth の Ridge 正則化 λ(既定 10.0)"),
+                 subspace_rank: int = typer.Option(1, "--subspace-rank", help="射影部分空間のランク(既定 1)"),
+                 subspace_scale: float = typer.Option(0.7, "--subspace-scale", help="副方向の消去倍率(既定 0.7)"),
+                 protect_think: bool = typer.Option(False, "--protect-think/--no-protect-think", help="</think> 直前の活性を B 側保護空間へ追加する"),
                  show: int = typer.Option(30, "--show")):
     """全部の部品(注意ヘッド・線形注意のヘッド・MLP のニューロン)を、方向への書き込みの量で順位づけする。質問 1 問につき 1 回流すだけで、
     部品ごとに「その層の方向 r̂ にどれだけ書いたか」(ヘッドは出力·r̂、ニューロンは活性 ×(ffn_down の列·r̂))を読み、点数 =
@@ -3683,7 +3728,10 @@ def heads_writes(c: Common, holder: dict,
     d = s.heads_writes(name, contrast=contrast, select_layer=select_layer, kinds=unit_kinds, positions=positions, subset=subset,
                        max_examples=max_examples, verify_top=verify_top, verify_sample=verify_sample, verify_mode=verify_mode,
                        verify_examples=verify_examples, score_layers=s.score_layers_of(score_layers), name=out_name,
-                       loop_direction=loop_direction, save_q=save_q)
+                       loop_direction=loop_direction, save_q=save_q, score_mode=score_mode,
+                       post_norm_writes=post_norm_writes, balanced_kinds=balanced_kinds, proj_mode=proj_mode,
+                       b_orth_ridge=b_orth_ridge, subspace_rank=subspace_rank, subspace_scale=subspace_scale,
+                       protect_think=protect_think)
     ts = d.get("totals_share") or {}
     lines = [f"{d['path']}(選ぶ層 L{d['select_layer']}、A {d['n']['A']} 問・B {d['n']['B']} 問、A−B の差 {d['gap']:.2f}、{d['seconds']:.0f} 秒)",
              "部品: " + "・".join(f"{KIND_JA[k]} {n}" for k, n in d["n_units"].items() if n)

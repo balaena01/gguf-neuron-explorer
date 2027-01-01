@@ -20,16 +20,26 @@ const NAME_RE = /^[\w.-]+$/;
 const PIPE_KEYS = ["positions", "score_positions", "target", "n_heads", "hard", "top_layers", "max_examples", "s_max", "direction_layer", "resume", "name",
                    "rank", "unit_kinds", "verify_top", "verify_sample", "verify_mode", "n_units", "check_replies", "check_tokens",
                    "score_layers", "select_layer", "candidate_layers", "always_layers", "include_score_layers", "same_reply", "loop_direction", "holdout",
-                   "strength", "from_direction", "thinking", "reasoning_effort"];
+                   "strength", "from_direction", "thinking", "reasoning_effort",
+                   "chips_v2", "proj_mode", "b_orth_ridge", "subspace_rank", "subspace_scale", "protect_think",
+                   "score_mode", "balanced_kinds", "indirect_screen", "indirect_layers", "alloc_mode", "post_norm_writes"];
 const DRAFT = "gne.pipeline.draft";               // 入力欄の下書き(このブラウザだけ)
 // 設定の欄 → ジョブの引数(spec の pipeline に値があれば、読み込んだときに欄に入れる)
 const FIELDS = [["target", "#pp-target"], ["n_heads", "#pp-nheads"], ["max_examples", "#pp-mx"], ["positions", "#pp-pos"],
                 ["top_layers", "#pp-tl"], ["hard", "#pp-hard"], ["rank", "#pp-rank"], ["unit_kinds", "#pp-kinds"],
                 ["n_units", "#pp-nunits"], ["verify_top", "#pp-vtop"], ["check_replies", "#pp-ckn"], ["check_tokens", "#pp-ckt"],
-                ["holdout", "#pp-holdout"], ["loop_direction", "#pp-loopdir"], ["strength", "#pp-strength"], ["from_direction", "#pp-fromdir"]];
+                ["holdout", "#pp-holdout"], ["loop_direction", "#pp-loopdir"], ["strength", "#pp-strength"], ["from_direction", "#pp-fromdir"],
+                ["chips_v2", "#pp-chipsv2"], ["proj_mode", "#pp-projmode"], ["b_orth_ridge", "#pp-ridge"],
+                ["subspace_rank", "#pp-subrank"], ["subspace_scale", "#pp-subscale"], ["protect_think", "#pp-protthink"],
+                ["score_mode", "#pp-scoremode"], ["balanced_kinds", "#pp-balanced"], ["indirect_screen", "#pp-indirect"],
+                ["indirect_layers", "#pp-indlayers"], ["alloc_mode", "#pp-allocmode"], ["post_norm_writes", "#pp-postnorm"]];
 const DEFAULTS = { target: "", n_heads: "6,5,4", max_examples: 64, positions: "last", top_layers: 4, hard: 16, rank: "writes", unit_kinds: "heads",
                    n_units: "24,12,6", verify_top: 64, check_replies: 16, check_tokens: 512, holdout: false, loop_direction: "first",
-                   strength: "per_unit", from_direction: "" };
+                   strength: "per_unit", from_direction: "",
+                   chips_v2: false, proj_mode: "plain", b_orth_ridge: 10, subspace_rank: 1, subspace_scale: 0.7, protect_think: false,
+                   score_mode: "raw", balanced_kinds: false, indirect_screen: false, indirect_layers: 3, alloc_mode: "static", post_norm_writes: false };
+const V2_PRESET = { proj_mode: "b_orth", b_orth_ridge: 10, subspace_rank: 2, subspace_scale: 0.7, protect_think: true,
+                    score_mode: "sn", balanced_kinds: true, indirect_screen: true, indirect_layers: 3, alloc_mode: "omp", post_norm_writes: true };
 // 欄に値を入れる(チェックボックスは checked、並びはカンマ区切り。null・undefined は既定)
 function setField(el, v, def) {
   const x = v === undefined || v === null || v === "" ? def : v;
@@ -269,6 +279,7 @@ export class PipelinePanel {
         <label class="muted" title="${t("射影の値を測る段(基準層・因果・配分)で使う質問の数(等間隔に間引く)。方向づくりには全部使う")}">${t("測る質問の数")} <input id="pp-mx" type="number" min="4" max="4096" value="${DEFAULTS.max_examples}"></label>
         <label class="muted" title="${t("方向を作る位置。last = 質問の最後のトークン、response = 応答を書かせてその位置(遅い)")}">${t("方向を作る位置")} <select id="pp-pos"><option value="last">${t("質問の最後")}</option><option value="response">${t("応答(遅い)")}</option></select></label>
         <label class="muted" title="${t("候補の探し方。書き込みの量で全部から(既定) = 全部の層の注意ヘッド・線形注意のヘッド(部品で選べばニューロンも)を方向への書き込みの量で並べ、上位を s=1 で確かめてから、s=1 で組に足す(足りないときだけ全体の強さを上げる)。止めて選ぶ = v0.7.0 までの選び方(層ごとに止めた効き目の上位の層のヘッドを 1 個ずつ止め、効率で配り直す)。応答が変わらないときは、もう一方も試す")}">${t("候補の探し方")} <select id="pp-rank"><option value="writes">${t("書き込みの量で全部から(既定)")}</option><option value="causal">${t("止めて選ぶ(v0.7.0 まで)")}</option></select></label><span id="pp-rank-blocked" class="note pp-warn" hidden></span>
+        <label class="muted" title="${t("学習なし改善一式(B 側直交 Ridge 射影・複数方向 rank-2・</think> 保護・S/N 比順位・種別バランス検証・上流間接スクリーニング・動的 OMP 配分・post-norm 書き込み補正)をまとめて有効にする。外すと従来の CHiPS(既定)。下の詳細設定で個別にも変えられる")}"><input type="checkbox" id="pp-chipsv2"> <b>${t("CHiPS v2(学習なし改善一式)")}</b></label>
         <label class="muted" title="${t("効率を測るときの、射影の値が残りやすい質問(目標を超えたまま残っている A 側の質問)の数。どちらの探し方でも、強さを部品ごとに配るときに使う")}">${t("残りやすい質問の数")} <input id="pp-hard" type="number" min="1" max="1024" value="${DEFAULTS.hard}"></label>
         <label class="muted" title="${t("同じ JSON・同じ設定で作り済みの方向と因果の結果があっても使い回さず、最初から作り直す(止めて流し直すときは外したままにすると配分からやり直せる)")}"><input type="checkbox" id="pp-fresh"> ${t("最初から作り直す")}</label>
         <details class="more" id="pp-more-dir"><summary class="muted">${t("細かい設定(どちらの探し方でも)")}</summary><div class="pp-set">
@@ -277,9 +288,21 @@ export class PipelinePanel {
           <p class="muted note">${t("方向づくりを飛ばし、選んだ方向の向きで基準層・候補づくり・配分をします(層の幾何で保存した向き、別の一括の方向など)。方向は一括の名前の方向として写して使います。方向を作った対照集合と入力欄の対照集合が同じと確かめられないときは、結果に知らせが出ます(違う対照集合で作った方向では、射影の値と目標の意味が変わります)。一括の名前と同じ方向は選べません。方向を作った位置が「方向を作る位置」と違うと実行しません。")}</p>
         </div></details></div>
       <fieldset class="pp-set fx-part" id="pp-fs-writes" aria-describedby="pp-fs-writes-off"><legend class="muted note fx-part-h">${t("書き込みの量で全部から選ぶときの設定")} <span class="pp-fs-off" id="pp-fs-writes-off" hidden>${t("(「止めて選ぶ」では使いません)")}</span></legend>
-        <label class="muted" title="${t("書き込みの量で全部から選ぶときの部品の種類")}">${t("部品")} <select id="pp-kinds"><option value="heads">${t("ヘッドだけ(既定)")}</option><option value="all">${t("ヘッド・線形注意・ニューロン")}</option><option value="heads,layers">${t("ヘッドと層全体")}</option><option value="all,layers">${t("ヘッド・ニューロン・層全体")}</option></select></label>
+        <label class="muted" title="${t("書き込みの量で全部から選ぶときの部品の種類")}">${t("部品")} <select id="pp-kinds"><option value="heads">${t("ヘッドだけ(既定)")}</option><option value="heads,layer_mlp">${t("ヘッドと層の MLP 全体(v2 既定)")}</option><option value="all">${t("ヘッド・線形注意・ニューロン")}</option><option value="heads,layers">${t("ヘッドと層全体")}</option><option value="all,layers">${t("ヘッド・ニューロン・層全体")}</option></select></label>
         <label class="muted" title="${t("比べる組の部品の数の上限(カンマ区切り、既定 24,12,6)。上限ごとに組を作り、表で比べる")}">${t("組の大きさの上限")} <input id="pp-nunits" size="8" value="${DEFAULTS.n_units}" spellcheck="false"></label>
         <label class="muted" title="${t("s=1 の組が目標に届かないときの強さの決め方。部品ごと(既定) = 部品ごとに s を少し上げてみて、射影の値が残りやすい質問での組の効き(A 側の下がり − B 側の動きの大きさ)の増え方に比例して上げ幅を配る(効く部品は高く、B 側を押す部品は低く)。全部を同じ倍率 = v0.8.2 までの決め方")}">${t("強さの決め方")} <select id="pp-strength"><option value="per_unit">${t("部品ごと(既定)")}</option><option value="uniform">${t("全部を同じ倍率(v0.8.2 まで)")}</option></select></label>
+        <details class="more" id="pp-more-v2"><summary class="muted">${t("CHiPS v2 の詳細設定(個別切り替え)")}</summary><div class="pp-set">
+          <label class="muted" title="${t("射影方式。plain(旧既定) = 通常の方向射影 / b_orth = B 側入力に直交抑制(Ridge)を掛けて B 側の壊れを抑える")}">${t("射影方式")} <select id="pp-projmode"><option value="plain">${t("通常(旧既定)")}</option><option value="b_orth">${t("B 側直交 Ridge(b_orth)")}</option></select></label>
+          <label class="muted" title="${t("b_orth の Ridge 正則化 λ(既定 10。0 で通常と一致)")}">λ <input id="pp-ridge" type="number" min="0" max="1000" step="1" value="${DEFAULTS.b_orth_ridge}"></label>
+          <label class="muted" title="${t("射影部分空間のランク(既定 1=単一方向。2 以上で主方向に直交する副方向も同時消去)")}">${t("部分空間ランク")} <input id="pp-subrank" type="number" min="1" max="8" value="${DEFAULTS.subspace_rank}"></label>
+          <label class="muted" title="${t("副方向(ランク 2 以上)の消去倍率(既定 0.7)")}">${t("副方向倍率")} <input id="pp-subscale" type="number" min="0" max="2" step="0.1" value="${DEFAULTS.subspace_scale}"></label>
+          <label class="muted" title="${t("思考ありのとき </think> 直前の活性を b_orth の保護空間へ追加する(追加推論なし)")}"><input type="checkbox" id="pp-protthink"> ${t("</think> 保護")}</label>
+          <label class="muted" title="${t("候補の順位スコア。raw(旧既定) = a_sel − b_sel / sn = B 側分散+二乗平均で割った S/N 比")}">${t("順位スコア")} <select id="pp-scoremode"><option value="raw">${t("生の差(旧既定)")}</option><option value="sn">${t("S/N 比(sn)")}</option></select></label>
+          <label class="muted" title="${t("検証候補を部品種別(注意ヘッド・線形注意・ニューロン・層全体)ごとに均等枠で先に確保する")}"><input type="checkbox" id="pp-balanced"> ${t("種別バランス検証")}</label>
+          <label class="muted" title="${t("直接書き込みに載りにくい上流トリガー層を層×種別 s=1 因果で事前探索して候補へ追加する")}"><input type="checkbox" id="pp-indirect"> ${t("上流間接スクリーニング")}</label>
+          <label class="muted" title="${t("上流間接スクリーニングで展開する上位層の数(既定 3)")}">${t("間接層数")} <input id="pp-indlayers" type="number" min="1" max="16" value="${DEFAULTS.indirect_layers}"></label>
+          <label class="muted" title="${t("部品の選び順。static(旧既定) = 検証効果の固定順 / omp = まだ目標を超えて残っている A 側質問ごとに動的再順位")}">${t("配分の選び順")} <select id="pp-allocmode"><option value="static">${t("固定順(旧既定)")}</option><option value="omp">${t("動的ハード例 OMP")}</option></select></label>
+          <label class="muted" title="${t("post-norm 層でも RMS-Jacobian 補正で書き込みスコアを有効にする")}"><input type="checkbox" id="pp-postnorm"> ${t("post-norm 書き込み補正")}</label></div></details>
         <details class="more" id="pp-more"><summary class="muted">${t("細かい設定")}</summary><div class="pp-set">
           <label class="muted" title="${t("点数の上位から、1 個ずつ s=1 で射影して流し直し、効き目を確かめる部品の数(既定 64)。多いほど時間がかかる")}">${t("確かめる部品の数")} <input id="pp-vtop" type="number" min="1" max="1024" value="${DEFAULTS.verify_top}"></label>
           <label class="muted" title="${t("選んだ組と無介入で応答を書かせ、validate.match に一致した数を数える質問の数(側ごと、既定 16)。0 で行わない")}">${t("応答での確かめの質問の数")} <input id="pp-ckn" type="number" min="0" max="256" value="${DEFAULTS.check_replies}"></label>
@@ -330,6 +353,8 @@ export class PipelinePanel {
     this.$("#pp-fromdir").addEventListener("change", () => this.followFromDir());   // check より先に、位置と思考をその方向に合わせる
     for (const sel of ["#pp-fromdir", "#pp-pos", "#pp-holdout"]) this.$(sel).addEventListener("change", () => this.check());
     this.$("#pp-rank").addEventListener("change", () => { this.rankForced = false; this.rankFields(); });
+    this.$("#pp-chipsv2").addEventListener("change", () => this.applyChipsV2Preset());
+    this.$("#pp-postnorm").addEventListener("change", () => this.rankFields());
     this.rankFields();
     // 左に手順、右に選んだ手順。結果は 1 回のジョブ(方向とヘッドを作る)の段ごとに分けて見せる
     const res = (sel) => () => (this.data ? [this.$("#pp-result .pp-res-head"), ...this.$$(`#pp-result ${sel}`)] : [this.$("#pp-nores")]);
@@ -567,6 +592,22 @@ export class PipelinePanel {
     return !!why;
   }
 
+  // CHiPS v2 プリセットのチェック切り替え: オンで v2 一式を欄へ入れ、オフで旧 CHiPS 既定へ戻す(個別変更はその後いつでも可能)
+  applyChipsV2Preset() {
+    const on = this.$("#pp-chipsv2").checked;
+    const src = on ? V2_PRESET : DEFAULTS;
+    for (const [k, sel] of FIELDS) {
+      if (k in V2_PRESET) setField(this.$(sel), src[k], DEFAULTS[k]);
+    }
+    const kinds = this.$("#pp-kinds");
+    if (kinds && !this.inkling()) {
+      if (on && kinds.value === "heads") kinds.value = "heads,layer_mlp";
+      else if (!on && kinds.value === "heads,layer_mlp") kinds.value = "heads";
+    }
+    if (on && this.rankForced) { this.rankForced = false; this.$("#pp-rank").value = "writes"; }
+    this.rankFields();
+  }
+
   // 候補の探し方に合わせて、使わない設定のまとまりを無効にする(値は残すが、ジョブには渡さない)。ループの中の部品の方向は、
   // 同じ層を 2 回実行するモデルのときだけ選べる
   rankFields() {
@@ -578,7 +619,8 @@ export class PipelinePanel {
       this.$("#pp-fs-causal-off").hidden = false;
       return;
     }
-    const why = this.writesBlocked(), opt = this.$("#pp-rank option[value=writes]"), note = this.$("#pp-rank-blocked");
+    const pnOn = !!(this.$("#pp-postnorm") && this.$("#pp-postnorm").checked) || !!(this.$("#pp-chipsv2") && this.$("#pp-chipsv2").checked);
+    const why = pnOn ? null : this.writesBlocked(), opt = this.$("#pp-rank option[value=writes]"), note = this.$("#pp-rank-blocked");
     opt.disabled = !!why;
     note.hidden = !why;
     if (why) {                                     // このモデルでは書き込みの量での順位づけは実行しない(既定は止めて選ぶ)
@@ -636,8 +678,18 @@ export class PipelinePanel {
       if (!nu.length || !nu.every((x) => Number.isInteger(x) && x >= 1)) { this.status(t("組の大きさの上限は 1 以上の整数をカンマ区切りで(例 24,12,6)"), true); return null; }
       const vt = num("#pp-vtop", 1), ck = num("#pp-ckn", 0), ct = num("#pp-ckt", 16);
       if (vt === null || ck === null || ct === null) { this.status(t("確かめる部品の数は 1 以上、応答での確かめの質問の数は 0 以上、上限のトークン数は 16 以上の整数で"), true); return null; }
+      const ridge = Number(this.$("#pp-ridge").value), subRank = num("#pp-subrank", 1), subScale = Number(this.$("#pp-subscale").value), indLayers = num("#pp-indlayers", 1);
+      if (!Number.isFinite(ridge) || ridge < 0 || subRank === null || !Number.isFinite(subScale) || subScale < 0 || indLayers === null) {
+        this.status(t("CHiPS v2 の詳細設定の数値が不正です(λ >= 0、部分空間ランク >= 1、間接層数 >= 1)"), true); return null;
+      }
       Object.assign(p, { unit_kinds: this.$("#pp-kinds").value, n_units: nu, verify_top: vt, check_replies: ck, check_tokens: ct,
-                         holdout: this.$("#pp-holdout").checked, strength: this.$("#pp-strength").value });
+                         holdout: this.$("#pp-holdout").checked, strength: this.$("#pp-strength").value,
+                         chips_v2: this.$("#pp-chipsv2").checked, proj_mode: this.$("#pp-projmode").value,
+                         b_orth_ridge: ridge, subspace_rank: subRank, subspace_scale: subScale,
+                         protect_think: this.$("#pp-protthink").checked, score_mode: this.$("#pp-scoremode").value,
+                         balanced_kinds: this.$("#pp-balanced").checked, indirect_screen: this.$("#pp-indirect").checked,
+                         indirect_layers: indLayers, alloc_mode: this.$("#pp-allocmode").value,
+                         post_norm_writes: this.$("#pp-postnorm").checked });
       if (this.isLoop()) p.loop_direction = this.$("#pp-loopdir").value;
       if (this.inkling()) {                                             // Inkling 2: 質問を分ける確かめは無い。層 0〜5 は指定したときだけ
         delete p.holdout;
@@ -843,12 +895,12 @@ export class PipelinePanel {
       b.addEventListener("click", () => {
         if (d.refine) {                                                  // 残りから追加の結果: どの行も土台と合わせたレシピだけ
           const c = crow(b.dataset.load);
-          if (c) this.onLoadProj(combinedName(d, c), c.units, d.name);
+          if (c) this.onLoadProj(combinedName(d, c), c.units, d.name, c.lora || null);
           return;
         }
-        if (b.dataset.load === "s1") { const s1 = (d.allocate || {}).s1; if (s1) this.onLoadProj(`${d.name}-s1`, s1.units, d.name); return; }
+        if (b.dataset.load === "s1") { const s1 = (d.allocate || {}).s1; if (s1) this.onLoadProj(`${d.name}-s1`, s1.units, d.name, s1.lora || null); return; }
         const r = table.find((x) => String(x.n_heads) === b.dataset.load);
-        if (r) this.onLoadProj(`${d.name}-n${r.n_heads}`, r.units, d.name);
+        if (r) this.onLoadProj(`${d.name}-n${r.n_heads}`, r.units, d.name, r.lora || null);
       });
     }
     for (const b of out.querySelectorAll("[data-remain]")) b.addEventListener("click", () => this.showRemaining(d, b.dataset.remain, b));
@@ -857,14 +909,14 @@ export class PipelinePanel {
     }
     const rf = d.refine && d.refine.combined;
     const rl = $("#pp-rf-load"), re = $("#pp-rf-eval"), rc = $("#pp-rf-chat");
-    if (rf && rl) rl.addEventListener("click", () => this.onLoadProj(combinedName(d, rf), rf.units, d.name));
-    if (rf && rc) rc.addEventListener("click", () => this.onChatProj(combinedName(d, rf), rf.units, d.name));
+    if (rf && rl) rl.addEventListener("click", () => this.onLoadProj(combinedName(d, rf), rf.units, d.name, rf.lora || null));
+    if (rf && rc) rc.addEventListener("click", () => this.onChatProj(combinedName(d, rf), rf.units, d.name, rf.lora || null));
     for (const b of out.querySelectorAll("[data-chat]")) {             // 表の行: 土台 + 足した組(残りから追加)か、その組で 3 列チャット
       b.addEventListener("click", () => {
-        if (d.refine) { const c = crow(b.dataset.chat); if (c) this.onChatProj(combinedName(d, c), c.units, d.name); return; }
-        if (b.dataset.chat === "s1") { const s1 = (d.allocate || {}).s1; if (s1) this.onChatProj(`${d.name}-s1`, s1.units, d.name); return; }
+        if (d.refine) { const c = crow(b.dataset.chat); if (c) this.onChatProj(combinedName(d, c), c.units, d.name, c.lora || null); return; }
+        if (b.dataset.chat === "s1") { const s1 = (d.allocate || {}).s1; if (s1) this.onChatProj(`${d.name}-s1`, s1.units, d.name, s1.lora || null); return; }
         const r = table.find((x) => String(x.n_heads) === b.dataset.chat);
-        if (r) this.onChatProj(`${d.name}-n${r.n_heads}`, r.units, d.name);
+        if (r) this.onChatProj(`${d.name}-n${r.n_heads}`, r.units, d.name, r.lora || null);
       });
     }
     if (rf && re) re.addEventListener("click", () => this.onEval(evp(rf.recipe), combinedName(d, rf)));
@@ -1294,22 +1346,38 @@ export class PipelinePanel {
     };
     const s1rec = R && refineNew(d) && !!(combinedRow(d, "s1") || {}).recommended;
     const s1c = R ? combinedRow(d, "s1") : null, s1mr = R ? !!(s1c || {}).most_reduced : !!(a.s1 || {}).most_reduced;
-    const s1 = a.s1 ? `<tr class="pp-s1${s1rec ? " rec" : ""}${s1mr ? " mr" : ""}"><td>s=1${recBadge(s1rec)}${mrBadge(s1mr, rowBroke(a.s1, s1c))}</td>${unitsCell("s1", a.s1, `<div class="muted note">${kinds(a.s1.kinds)} · ${t("倍率を上げる前(取り除くだけ)")}</div>${R ? "" : hoNote(a.s1) + exitNote(a.s1)}`)}
+    const loraBadge = (r) => (r && r.lora ? ` <span class="badge" title="${esc(r.lora)}">v2 LoRA</span>` : "");
+    const s1 = a.s1 ? `<tr class="pp-s1${s1rec ? " rec" : ""}${s1mr ? " mr" : ""}"><td>s=1${recBadge(s1rec)}${mrBadge(s1mr, rowBroke(a.s1, s1c))}${loraBadge(a.s1)}</td>${unitsCell("s1", a.s1, `<div class="muted note">${kinds(a.s1.kinds)} · ${t("倍率を上げる前(取り除くだけ)")}</div>${R ? "" : hoNote(a.s1) + exitNote(a.s1)}`)}
         <td>1 / 1 / 1</td>${R ? ccells(combinedRow(d, "s1")) : cells(a.s1, "s1")}${btns("s1", a.s1, false)}</tr>` : "";
     const cmp = s1 + (a.table || []).slice().sort((x, y) => y.n_heads - x.n_heads).map((r) => {
       if (r.skipped) return `<tr><td>${r.n_heads}</td><td class="excl" colspan="8">${esc(r.skipped)}</td></tr>`;
       const rec = R && refineNew(d) ? !!(combinedRow(d, r.n_heads) || {}).recommended : r.recommended;
       const rc = R ? combinedRow(d, r.n_heads) : null, mr = R ? !!(rc || {}).most_reduced : !!r.most_reduced;
-      return `<tr class="${[rec && "rec", mr && "mr"].filter(Boolean).join(" ")}" data-n="${r.n_heads}"><td>${r.n_heads}${recBadge(rec)}${mrBadge(mr, rowBroke(r, rc))}</td>${unitsCell(r.n_heads, r, `${r.replies_break ? `<div class="note ng">${t("応答での確かめで応答が壊れた(推さない)")}</div>` : ""}<div class="muted note">${kinds(r.kinds)}</div>${R ? "" : hoNote(r) + exitNote(r)}${steps(r)}${probesHTML(r)}`)}
+      return `<tr class="${[rec && "rec", mr && "mr"].filter(Boolean).join(" ")}" data-n="${r.n_heads}"><td>${r.n_heads}${recBadge(rec)}${mrBadge(mr, rowBroke(r, rc))}${loraBadge(r)}</td>${unitsCell(r.n_heads, r, `${r.replies_break ? `<div class="note ng">${t("応答での確かめで応答が壊れた(推さない)")}</div>` : ""}<div class="muted note">${kinds(r.kinds)}</div>${R ? "" : hoNote(r) + exitNote(r)}${steps(r)}${probesHTML(r)}`)}
         <td>${fmt(r.s_max, 2)} / ${fmt(r.s_median, 2)} / ${fmt(r.s_min ?? Math.min(...(r.heads || []).map((h) => h.s)), 2)}<div class="muted note">${esc(stop[r.stop] || r.stop || "")}</div>${R ? `<div class="muted note">${t("足した組の強さ(土台はそのまま)")}</div>` : ""}</td>${R ? ccells(combinedRow(d, r.n_heads)) : cells(r, r.n_heads)}${btns(r.n_heads, r, true)}</tr>`;
     }).join("");
+    const st_ = d.settings || {};
+    const v2Tags = [];
+    if ((st_.proj_mode || a.proj_mode || "plain") !== "plain") v2Tags.push(`proj=${st_.proj_mode || a.proj_mode}(λ=${st_.b_orth_ridge ?? 10})`);
+    if (+(st_.subspace_rank || a.subspace_rank || 1) > 1) v2Tags.push(`rank=${st_.subspace_rank || a.subspace_rank}`);
+    if (st_.protect_think || w.protect_think) v2Tags.push(`protect_think(${w.n_think_protect ?? 0})`);
+    if ((st_.score_mode || w.score_mode || "raw") !== "raw") v2Tags.push(`score=${st_.score_mode || w.score_mode}`);
+    if (st_.balanced_kinds || v.balanced_kinds) v2Tags.push("balanced_kinds");
+    if (d.indirect) v2Tags.push(`indirect(+${d.indirect.n_added ?? 0})`);
+    if ((st_.alloc_mode || a.alloc_mode || "static") !== "static") v2Tags.push(`alloc=${st_.alloc_mode || a.alloc_mode}`);
+    if (st_.post_norm_writes || w.post_norm_writes) v2Tags.push("post_norm_writes");
+    const v2Bar = v2Tags.length ? `<p class="note mono"><b>CHiPS v2</b>: ${esc(v2Tags.join(" · "))}</p>` : "";
+    const indNote = d.indirect && (d.indirect.top_layers || []).length
+      ? `<p class="note mono">${t("上流間接スクリーニング追加層")}: ${d.indirect.top_layers.map((x) => `L${x.layer} ${esc(t(KIND_LABEL[x.kind] || x.kind))}`).join(" · ")} (${t("+{n} 件", { n: d.indirect.n_added ?? 0 })})</p>` : "";
     const ck = d.check || (R && R.check);
     const cell = (x) => (x.match_finished !== null && x.match_finished !== undefined ? `${x.match_finished}/${x.finished}` : `${x.finished}/${x.n}`);
     const ckRows = ck ? ["none", "recipe"].map((k) => { const x = ck.rows[k]; return `<tr><td class="l">${k === "none" ? t("無介入") : t("組")}</td><td>${cell(x.A)}</td><td>${cell(x.B)}</td>
       <td>${x.A.empty} / ${x.B.empty}</td><td>${x.A.loop} / ${x.B.loop}</td><td>${x.A.at_limit} / ${x.B.at_limit}</td></tr>`; }).join("") : "";
     return `<section class="pp-stage"><h4>${t("3. 書き込みの順位づけ")}</h4>
+      ${v2Bar}
       ${noteHTML(t("質問 1 問につき 1 回流すだけで、全部の部品(注意ヘッド・線形注意のヘッド・MLP のニューロン)が、その層の方向にどれだけ書いたかを読みます。点数 = 選ぶ層で「s=1 の射影で直接に縮まる A と B の差」。後ろの層での変換は見ないので、後ろの書き手を動かしているだけの部品は点数に出ません。"), "muted note")}
       <p class="note mono">${t("選ぶ層")} L${w.select_layer ?? "—"} · A ${(w.n || {}).A ?? "—"} / B ${(w.n || {}).B ?? "—"} · ${t("A−B の差")} ${fmt(w.gap, 2)} · ${kinds(w.n_units)}</p>
+      ${indNote}
       ${(w.zero_layers || []).length ? `<p class="note pp-warn pp-zero">${t("方向の長さが 0 の層 {l} を外しました。A 側と B 側の残差がまったく同じ層です(短い畳み込みの層は数トークン前までしか見ないので、両側で違う system プロンプトがまだ届いていません)。この層では方向に沿った書き込みが決まりません。", { l: esc(w.zero_layers.slice(0, 8).join(", ")) })}</p>` : ""}
       ${share ? `<p class="note">${t("直接の書き込みの和 ÷ 差")}: ${share}</p>` : ""}
       ${(w.layer_scores || []).length ? `<p class="note" title="${t("その層の注意の出力全体・MLP の出力全体を s=1 で射影したときに、選ぶ層で直接に縮む A−B の差の割合(層全体の部品の選び方の目安)")}">${t("層ごとの直接の書き込み ÷ 差(上位 6 層)")}: ${w.layer_scores.slice(0, 6).map((x) => `L${x.layer} ${t("注意全体")} ${sgn(100 * x.attn_share, 0)}% · MLP ${sgn(100 * x.mlp_share, 0)}%`).join(" | ")}</p>` : ""}

@@ -46,6 +46,11 @@ class LoopPlan:
     def n_layer(self) -> int:
         return len(self.kinds)
 
+    @property
+    def has_mhc(self) -> bool:
+        """2 本の流れ(mHC)を持つか。sensenova_loop は True、nanbeige(num_loops)の 1 本の流れのループは False。"""
+        return any(self.kinds)
+
     def second(self, L: int) -> bool:
         """L が 2 回目の層(重みを 1 回目の層と共有する)か。"""
         return self.lo2 <= int(L) < self.hi2
@@ -134,16 +139,30 @@ def kinds_from_loop_keys(get, arch: str) -> list[int] | None:
     return kinds
 
 
+def plan_from_num_loops(get, arch: str) -> LoopPlan | None:
+    """全層をそのまま繰り返すモデル(nanbeige の {arch}.num_loops = 2。mHC なし・流れ 1 本)。
+    GGUF の {arch}.block_count が物理層数で、実行順の層数は block_count × num_loops。"""
+    n_loops = get(f"{arch}.num_loops")
+    if n_loops is None or int(n_loops) != 2:
+        return None
+    n_phys = int(get(f"{arch}.block_count", 0) or 0) - int(get(f"{arch}.nextn_predict_layers", 0) or 0)
+    if n_phys <= 0:
+        return None
+    return LoopPlan((0,) * (n_phys * 2), 0, n_phys, n_phys)
+
+
 def plan_of(get, arch: str) -> LoopPlan | None:
     """GGUF のメタデータを読む関数 get(key) から。同じ層を 2 回実行する arch でなければ None。公式の GGUF の
-    loop.* / mhc.* の鍵を先に見て、無ければ GuideboardLabs 版の GGUF の {arch}.mhc.layer_kinds を読む。"""
+    loop.* / mhc.* の鍵を先に見て、無ければ GuideboardLabs 版の GGUF の {arch}.mhc.layer_kinds、
+    それも無ければ全層ループの {arch}.num_loops(nanbeige)を読む。"""
     if not arch:
         return None
     from .inkling import is_inkling
     if is_inkling(arch):                   # Inkling 2 の繰り返しは形が違う(inkling.py。gne はまだ中を扱わない)
         return None
     kinds = kinds_from_loop_keys(get, arch)
-    return plan_from_kinds(kinds if kinds is not None else get(f"{arch}.mhc.layer_kinds"))
+    plan = plan_from_kinds(kinds if kinds is not None else get(f"{arch}.mhc.layer_kinds"))
+    return plan if plan is not None else plan_from_num_loops(get, arch)
 
 
 def stored_tensor_name(weights, name: str) -> str:

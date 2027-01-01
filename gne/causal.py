@@ -97,7 +97,9 @@ def _corr_label(session) -> str:
 
 def prepare(session, direction: str | DirectionSet, contrast, *, score_layers=None, primary: int | None = None,
             positions: str = "last", subset: str = "all", b_examples: int = 16, direction_layer: str = "own",
-            max_examples: int | None = None) -> Setup:
+            max_examples: int | None = None, proj_mode: str = "plain", b_inputs: dict | None = None,
+            a_means: dict | None = None, b_orth_ridge: float = 10.0, extra_dirs: dict | None = None,
+            subspace_rank: int = 1, subspace_scale: float = 0.7) -> Setup:
     from .direction import load_contrast
     ds = session.direction_set(direction) if isinstance(direction, str) else direction
     cs = contrast if isinstance(contrast, ContrastSet) else load_contrast(contrast)[0]
@@ -117,7 +119,11 @@ def prepare(session, direction: str | DirectionSet, contrast, *, score_layers=No
         [int(x) for x in np.linspace(0, nb - 1, b_examples).round().astype(int)]
     st = Setup(session, ds, cs, sc, Ls, prim, ProjBuilder(session.weights, session.direction_set,
                                                           direction_layer=direction_layer,
-                                                          correction=getattr(session, "proj_correction", True)),
+                                                          correction=getattr(session, "proj_correction", True),
+                                                          proj_mode=proj_mode, b_inputs=b_inputs,
+                                                          a_means=a_means, b_orth_ridge=b_orth_ridge,
+                                                          extra_dirs=extra_dirs, subspace_rank=subspace_rank,
+                                                          subspace_scale=subspace_scale),
                TmpLora(session), sorted(set(b_idx)))
     st.base = st.measure(None)
     return st

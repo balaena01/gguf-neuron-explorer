@@ -989,9 +989,9 @@ async function setView(v) {
           onRun: (kind, params) => jobsBar.start(kind, params),
           onOpenHead: (u) => openHead(u),
           onOpenNeuron: ({ layer, n }) => openNeuron({ layer, n }),       // 部品の表のニューロン → NEURON パネル
-          onLoadProj: (name, specs, dir) => replaceRecipe(name, () => state.recipe.loadProj(name, specs, dir)),
-          onChatProj: async (name, specs, dir) => {                       // レシピを置き換えて 3 列チャット(Inkling 2 は応答を読んで決める)
-            const ok = await replaceRecipe(name, () => state.recipe.loadProj(name, specs, dir));
+          onLoadProj: (name, specs, dir, lora) => replaceRecipe(name, () => state.recipe.loadProj(name, specs, dir, lora)),
+          onChatProj: async (name, specs, dir, lora) => {                       // レシピを置き換えて 3 列チャット(Inkling 2 は応答を読んで決める)
+            const ok = await replaceRecipe(name, () => state.recipe.loadProj(name, specs, dir, lora));
             if (ok !== false) { await chat.setSingle(false); startRecipeChat(); }
           },
           onEval: (params, label) => sendToEval(params, label),           // 評価へ送る(評価の画面で確かめてから始める)
@@ -1068,7 +1068,7 @@ async function setView(v) {
       evalView = new EvalView(xv, { recipe: state.recipe, inkling: () => !!(state.arch && state.arch.inkling),   // Inkling 2: 思考の後の回答で測る
                                     thinkInfo: () => (state.model && state.model.meta.thinking) || null,           // <think> の形: 「思考あり」の欄
                                     onRun: (p) => jobsBar.start("eval", p).catch((e) => { state.note = `${t("エラー")}: ${e.message}`; updateStatus(); return null; }), onRunJob: (kind, params) => jobsBar.start(kind, params),          // 組・方式のレシピを読み込む
-                                    onLoadProj: (name, specs) => replaceRecipe(name, () => state.recipe.loadProj(name, specs)),
+                                    onLoadProj: (name, specs, dir, lora) => replaceRecipe(name, () => state.recipe.loadProj(name, specs, dir, lora)),
                                     onLoadRecipe: async (rd, { scale = 1 } = {}) => {
                                       const us = (rd.units || []).map((u) => (u.mode === "proj" && !u.direction ? { ...u, direction: rd.default_direction } : u));
                                       // scale: 評価の倍率をユニットの強さに掛け込んで読み込む(チャットの「この強さをレシピに反映」と同じ式)
@@ -1076,7 +1076,8 @@ async function setView(v) {
                                         state.recipe.load(rd.name || "", us, rd.ablate, rd.sampling, rd.direction_layer,
                                                           { default_direction: rd.default_direction, default_key: rd.default_key,
                                                             loop_edits: rd.loop_edits,       // keyed の既定・2 回実行するモデルの当て方
-                                                            proj_correction: rd.proj_correction || "unrecorded" });   // 射影の補正の記録(v0.9.0)
+                                                            proj_correction: rd.proj_correction || "unrecorded",   // 射影の補正の記録(v0.9.0)
+                                                            proj_lora: rd.proj_lora, proj_lora_scale: rd.proj_lora_scale });
                                         if (scale !== 1) state.recipe.applyScale(scale);
                                       });
                                     } });
@@ -1328,7 +1329,7 @@ async function main() {
         recipeTouched(!off);
       },
       inProj: (L, h) => state.recipe.hasProj(L, h) || null,
-      onLoadProj: (name, specs, dir) => replaceRecipe(name, () => state.recipe.loadProj(name, specs, dir)),   // 強さの配分の組でレシピを置き換える
+      onLoadProj: (name, specs, dir, lora) => replaceRecipe(name, () => state.recipe.loadProj(name, specs, dir, lora)),   // 強さの配分の組でレシピを置き換える
       projDirections: () => (state.model ? (state.model.direction_sets || []).map((x) => x.name) : []),
       causalList: () => (state.model ? state.model.causal || [] : []),
       onNamed: (names) => { state.model.names = names; },

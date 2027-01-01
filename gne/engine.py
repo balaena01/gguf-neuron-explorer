@@ -601,8 +601,8 @@ class Engine:
     def loop_cvec_reaches(self) -> bool:
         """同じ層を 2 回実行する arch で、2 本の流れの中の層に足した control vector が次の層に届くグラフか。公式の改造版は
         2 本の流れの両方に足す。GuideboardLabs 版は、グラフの l_out が 2 本の平均(連続したテンソル)なら両方に足すように直した
-        llama.cpp、片方の流れの view なら届かない元の llama.cpp。"""
-        if self.loop is None:
+        llama.cpp、片方の流れの view なら届かない元の llama.cpp。mHC の無いループ(nanbeige)は常に届く。"""
+        if self.loop is None or not self.loop.has_mhc:
             return True
         if self._loop_cvec is None:
             g = self.loop_graph()
@@ -611,6 +611,8 @@ class Engine:
 
     def loop_inner_resid(self) -> bool:
         """2 本の流れの中の層(4〜26・28〜50)の残差 l_out を読めるか。GuideboardLabs 版は混ぜ合わせの値から作れるのでいつも読める。"""
+        if self.loop is None or not self.loop.has_mhc:
+            return True
         g = self.loop_graph()
         return g["flavor"] != "official" or g["inner_l_out"]
 

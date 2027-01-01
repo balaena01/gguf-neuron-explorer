@@ -157,10 +157,12 @@ export class ChatPanel {
     if (this.plain()) return [{ label: tr("0(無介入)"), units: [], cls: "" }];
     let cols;
     if (this.target === "recipe") {                // − 列はレシピ全体の符号を反転したもの(− のユニットだけ、ではない)
-      const s = this.scale;
-      cols = [{ label: tr("レシピ×({s})", { s: `−${fmt(s, 2)}` }), units: this.recipe.specs(-s), ablate: this.recipe.ablateAt(-s), cls: "minus" },
+      const s = this.scale, pl = this.recipe.projLora, pls = this.recipe.projLoraScale || 1;
+      cols = [{ label: tr("レシピ×({s})", { s: `−${fmt(s, 2)}` }), units: this.recipe.specs(-s), ablate: this.recipe.ablateAt(-s),
+                ...(pl ? { proj_lora: pl, proj_lora_scale: +(pls * -s).toFixed(4) } : {}), cls: "minus" },
               { label: tr("0(無介入)"), units: [], cls: "" },
-              { label: tr("レシピ×({s})", { s: `+${fmt(s, 2)}` }), units: this.recipe.specs(s), ablate: this.recipe.ablateAt(s), cls: "plus" }];
+              { label: tr("レシピ×({s})", { s: `+${fmt(s, 2)}` }), units: this.recipe.specs(s), ablate: this.recipe.ablateAt(s),
+                ...(pl ? { proj_lora: pl, proj_lora_scale: +(pls * s).toFixed(4) } : {}), cls: "plus" }];
     } else {
       const { layer: L, n } = this.neuron, d = this.dose, x = this.detail;
       const who = x && x.expert !== undefined && x.expert !== null ? `E${x.expert}:N${x.expert_neuron}` : n;   // MoE の層は L:Ee:Nn(方向押し)
@@ -239,7 +241,7 @@ export class ChatPanel {
       <div class="ch-tools"><span class="muted">system</span><input id="ch-system" class="ch-system" value="${esc(this.system)}" placeholder="${tr("空なら無し(音声で話すなら Respond in text.)")}">
         <label class="muted" title="${tr("右の列の応答を、ブラウザの音声で読み上げる")}"><input type="checkbox" id="ch-speak"${this.speak ? " checked" : ""}> 🔊 ${tr("読み上げ")}</label></div>
       <div class="ch-log${this.single || plain ? " single" : ""}">
-        <div class="ch-row ch-head">${cols.map((c) => `<div class="${c.cls}">${esc(c.label)}${
+        <div class="ch-row ch-head">${cols.map((c) => `<div class="${c.cls}">${esc(c.label)}${c.proj_lora ? ` <span class="badge rankk">v2 LoRA</span>` : ""}${
           this.target === "recipe" && c.units.length ? `<div class="ch-units muted">${c.units.map((u) => `<span class="u">${esc(unitLabel(u))}</span>`).join(" · ")}</div>` : ""}</div>`).join("")}</div>
         ${turns || `<p class="muted note">${plain ? tr("無介入のモデルの応答だけを生成します。") : this.single ? tr("+ の列(レシピありか、このニューロンを + で押した応答)だけで話します。比べたいときは 3 列に切り替えてください。")
           : tr("同じ発話を 3 列で生成します(左から −、無介入、+)。返答は列ごとに別の履歴になります。")}</p>`}
@@ -471,6 +473,7 @@ export class ChatPanel {
       ...(this.thinkInfo() ? { thinking: this.thinkOn() } : {}),
       columns: cols.map((c, ci) => ({
         label: c.label, units: c.units, ...(c.ablate ? { ablate: c.ablate } : {}),
+        ...(c.proj_lora ? { proj_lora: c.proj_lora, proj_lora_scale: c.proj_lora_scale } : {}),
         ...(this.target === "recipe" ? { proj_correction: this.recipe.projCorrection } : {}),   // 射影の補正(v0.9.0)
         messages: [...prev.flatMap((t) => [{ role: "user", content: said(t) }, { role: "assistant", content: t.replies[ci] }]),
                    { role: "user", content: said(turn) }],

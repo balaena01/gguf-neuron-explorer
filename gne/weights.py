@@ -168,12 +168,19 @@ class Weights:
             raise ValueError(f"{self.path}: general.architecture がありません")
         name = self.field("general.name") or self.path.stem
         n_layer = int(self.field(f"{arch}.block_count"))
+        n_loops_val = self.field(f"{arch}.num_loops")
+        if (n_loops_val is not None and int(n_loops_val) == 2
+                and self.field(f"{arch}.loop.count") is None
+                and self.field(f"{arch}.mhc.layer_kinds") is None):
+            n_layer = n_layer * int(n_loops_val)
         n_embd = int(self.field(f"{arch}.embedding_length"))
         ff = self.field(f"{arch}.feed_forward_length")
         if ff is None:                       # 全層 MoE で feed_forward_length を持たない arch(qwen4exp)
             ff = self.field(f"{arch}.expert_feed_forward_length", 0)
         if isinstance(ff, list):
             n_ff_per_layer = [int(x) for x in ff]
+            if len(n_ff_per_layer) * 2 == n_layer:
+                n_ff_per_layer = n_ff_per_layer * 2
             n_ff = n_ff_per_layer[0]
         else:
             n_ff_per_layer, n_ff = None, int(ff)
